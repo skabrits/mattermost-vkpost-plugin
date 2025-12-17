@@ -1,3 +1,10 @@
+FROM node:20-alpine as webapp
+WORKDIR /src/webapp
+COPY webapp/package*.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY webapp ./
+RUN npm run build    # должен положить main.js в webapp/dist
+
 FROM golang:1.24.6 as build
 WORKDIR /src
 COPY go.mod ./
@@ -13,5 +20,6 @@ RUN apk add --no-cache zip
 WORKDIR /bundle
 COPY plugin.json .
 COPY --from=build /out/plugin-linux-amd64 ./server/dist/
+COPY --from=webapp /src/webapp/dist ./webapp/dist/
 RUN tar -C /bundle -czf /bundle/mattermost-vkpost-plugin.tar.gz .
 RUN zip -r9 vkpost-plugin.zip ./*

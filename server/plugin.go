@@ -54,6 +54,8 @@ type User struct {
 	Username string `json:"username"`
 	UserID   string `json:"user_id"`
 	Admin    bool   `json:"admin"`
+
+	VkUserAccessToken string `json:"vk_user_access_token,omitempty"` // NEW
 }
 
 // ===== VK API constants / types =====
@@ -1204,6 +1206,458 @@ func tailLastLines(path string, n int) ([]string, error) {
 	}
 	return lines[len(lines)-n:], nil
 }
+
+// ===== webapp HTTP API =====
+
+type apiError struct {
+    Error string `json:"error"`
+}
+
+func writeJSONResp(w http.ResponseWriter, code int, v any) {
+    w.Header().Set("Content-Type", "application/json; charset=utf-8")
+    w.WriteHeader(code)
+    _ = json.NewEncoder(w).Encode(v)
+}
+
+func mmUserIDFromReq(r *http.Request) string {
+    // Mattermost прокидывает user id в заголовке к plugin endpoints
+    // (регистр в Go не важен)
+    if v := r.Header.Get("Mattermost-User-Id"); v != "" {
+        return v
+    }
+    if v := r.Header.Get("Mattermost-User-ID"); v != "" {
+        return v
+    }
+    if v := r.Header.Get("X-Mattermost-User-Id"); v != "" {
+        return v
+    }
+    return ""
+}
+
+func (p *Plugin) requireKnownUser(r *http.Request) (string, *User, bool) {
+    uid := mmUserIDFromReq(r)
+    if uid == "" {
+        return "", nil, false
+    }
+    u, err := p.ensureKnownUser(uid)
+    if err != nil {
+        return uid, nil, false
+    }
+    return uid, u, true
+}
+
+func (p *Plugin) getVkUserTokenFor(uid string) (string, error) {
+    p.mu.RLock()
+    defer p.mu.RUnlock()
+    if p.cfg == nil {
+        return "", errors.New("config не загружен")
+    }
+    u := p.cfg.Users[uid]
+    if u != nil && strings.TrimSpace(u.VkUserAccessToken) != "" {
+        return strings.TrimSpace(u.VkUserAccessToken), nil
+    }
+    // fallback (legacy): глобальный admin access token, если задан
+    if strings.TrimSpace(p.cfg.AdminAccessToken) != "" {
+        return strings.TrimSpace(p.cfg.AdminAccessToken), nil
+    }
+    // или пытаемся обновить по refresh_token, если он задан
+    if strings.TrimSpace(p.cfg.AdminUserToken) != "" {
+        tok, err := p.ensureAdminAccessToken("вызвать VK API (нужен user token)")
+        if err != nil {
+            return "", err
+        }
+        return tok, nil
+    }
+    return "", errors.New("не задан VK user access_token (ни в профиле пользователя, ни admin_access_token/admin_user_token)")
+}
+
+type apiGroup struct {
+    Alias   string `json:"alias"`
+    GroupID string `json:"group_id"`
+}
+
+type apiPostReq struct {
+    GroupAlias string   `json:"group_alias"`
+    Text       string   `json:"text"`
+    FileIDs    []string `json:"file_ids,omitempty"` // Mattermost file_ids
+    Links      []string `json:"links,omitempty"`    // опционально: ссылки как attachments (VK это принимает)
+}
+
+type apiEditReq struct {
+    GroupAlias string   `json:"group_alias"`
+    PostID     int      `json:"post_id"`
+    Text       string   `json:"text"`
+    FileIDs    []string `json:"file_ids,omitempty"`
+    Links      []string `json:"links,omitempty"`
+}
+
+type apiSetTokenReq struct {
+    AccessToken string `json:"access_token"`
+}
+
+// Реальная загрузка MM file_id -> VK photo attachments
+func (p *Plugin) uploadMMFilesAsWallPhotos(groupID int, userToken string, fileIDs []string) ([]string, error) {
+    if len(fileIDs) == 0 {
+        return nil, nil
+    }
+
+    // 1) получаем upload_url один раз
+    params := url.Values{}
+    params.Set("group_id", strconv.Itoa(groupID))
+    params.Set("access_token", userToken)
+    params.Set("v", vkAPIVersion)
+
+    raw, err := p.vkRequest("photos.getWallUploadServer", params)
+    if err != nil {
+        return nil, err
+    }
+    var srv wallUploadServerResponse
+    if err := json.Unmarshal(raw, &srv); err != nil {
+        return nil, err
+    }
+    if srv.UploadURL == "" {
+        return nil, fmt.Errorf("photos.getWallUploadServer не вернул upload_url")
+    }
+
+    client := p.httpc
+    if client == nil {
+        client = &http.Client{Timeout: 60 * time.Second}
+        p.httpc = client
+    }
+
+    var out []string
+    for _, fid := range fileIDs {
+        // MM -> bytes
+        data, appErr := p.API.GetFile(fid)
+        if appErr != nil {
+            return nil, fmt.Errorf("MM GetFile(%s): %s", fid, appErr.Error())
+        }
+        if len(data) == 0 {
+            return nil, fmt.Errorf("MM файл пустой: %s", fid)
+        }
+
+        // грубая проверка: это картинка?
+        ctype := http.DetectContentType(data[:min(512, len(data))])
+        if !strings.HasPrefix(ctype, "image/") {
+            return nil, fmt.Errorf("пока поддерживаются только изображения; файл %s имеет тип %s", fid, ctype)
+        }
+
+        // 2) upload to VK upload_url
+        var buf bytes.Buffer
+        writer := multipart.NewWriter(&buf)
+        part, err := writer.CreateFormFile("photo", "image.jpg")
+        if err != nil {
+            return nil, err
+        }
+        if _, err := part.Write(data); err != nil {
+            return nil, err
+        }
+        if err := writer.Close(); err != nil {
+            return nil, err
+        }
+
+        req, err := http.NewRequest(http.MethodPost, srv.UploadURL, &buf)
+        if err != nil {
+            return nil, err
+        }
+        req.Header.Set("Content-Type", writer.FormDataContentType())
+
+        resp, err := client.Do(req)
+        if err != nil {
+            return nil, err
+        }
+        body, _ := io.ReadAll(resp.Body)
+        resp.Body.Close()
+        if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+            return nil, fmt.Errorf("VK upload HTTP %d: %s", resp.StatusCode, string(body))
+        }
+
+        var up uploadResult
+        if err := json.Unmarshal(body, &up); err != nil {
+            return nil, fmt.Errorf("VK upload decode: %w (%s)", err, string(body))
+        }
+        if up.Photo == "" || up.Server == 0 || up.Hash == "" {
+            return nil, fmt.Errorf("VK upload unexpected: %s", string(body))
+        }
+
+        // 3) saveWallPhoto
+        saveParams := url.Values{}
+        saveParams.Set("group_id", strconv.Itoa(groupID))
+        saveParams.Set("photo", up.Photo)
+        saveParams.Set("server", strconv.Itoa(up.Server))
+        saveParams.Set("hash", up.Hash)
+        saveParams.Set("access_token", userToken)
+        saveParams.Set("v", vkAPIVersion)
+
+        rawSave, err := p.vkRequest("photos.saveWallPhoto", saveParams)
+        if err != nil {
+            return nil, err
+        }
+        var photos []savedPhoto
+        if err := json.Unmarshal(rawSave, &photos); err != nil {
+            return nil, fmt.Errorf("photos.saveWallPhoto decode: %w", err)
+        }
+        if len(photos) == 0 {
+            return nil, fmt.Errorf("photos.saveWallPhoto: пустой ответ")
+        }
+        ph := photos[0]
+        out = append(out, fmt.Sprintf("photo%d_%d", ph.OwnerID, ph.ID))
+    }
+
+    return out, nil
+}
+
+func min(a, b int) int {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+func (p *Plugin) ServeHTTP(c *plugin.Context, w http.ResponseWriter, r *http.Request) {
+    // ожидаем /api/v1/...
+    if !strings.HasPrefix(r.URL.Path, "/api/") {
+        http.NotFound(w, r)
+        return
+    }
+
+    uid, _, ok := p.requireKnownUser(r)
+    if !ok {
+        writeJSONResp(w, http.StatusUnauthorized, apiError{Error: "unauthorized: user not allowed"})
+        return
+    }
+
+    switch {
+    case r.Method == http.MethodGet && r.URL.Path == "/api/v1/groups":
+        p.mu.RLock()
+        cfg := p.cfg
+        p.mu.RUnlock()
+        if cfg == nil {
+            writeJSONResp(w, 500, apiError{Error: "config not loaded"})
+            return
+        }
+        groups := make([]apiGroup, 0, len(cfg.VKGroups))
+        for alias, g := range cfg.VKGroups {
+            groups = append(groups, apiGroup{Alias: alias, GroupID: g.GroupID})
+        }
+        writeJSONResp(w, 200, groups)
+        return
+
+    case r.Method == http.MethodPost && r.URL.Path == "/api/v1/me/vk_token":
+        var req apiSetTokenReq
+        if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+            writeJSONResp(w, 400, apiError{Error: "bad json"})
+            return
+        }
+        tok := strings.TrimSpace(req.AccessToken)
+        if tok == "" {
+            writeJSONResp(w, 400, apiError{Error: "access_token is empty"})
+            return
+        }
+        err := p.withConfig(func(cfg *Config) error {
+            u := cfg.Users[uid]
+            if u == nil {
+                return fmt.Errorf("user not found in cfg")
+            }
+            u.VkUserAccessToken = tok
+            return nil
+        })
+        if err != nil {
+            writeJSONResp(w, 500, apiError{Error: err.Error()})
+            return
+        }
+        writeJSONResp(w, 200, map[string]any{"ok": true})
+        return
+
+    case r.Method == http.MethodGet && r.URL.Path == "/api/v1/wall/list":
+        alias := strings.TrimSpace(r.URL.Query().Get("group_alias"))
+        countStr := strings.TrimSpace(r.URL.Query().Get("count"))
+        count := 10
+        if countStr != "" {
+            if v, err := strconv.Atoi(countStr); err == nil && v > 0 && v <= 100 {
+                count = v
+            }
+        }
+        if alias == "" {
+            writeJSONResp(w, 400, apiError{Error: "group_alias required"})
+            return
+        }
+
+        // ВСЕГДА user token (по твоему требованию)
+        userToken, err := p.getVkUserTokenFor(uid)
+        if err != nil {
+            writeJSONResp(w, 400, apiError{Error: "VK user token required: " + err.Error()})
+            return
+        }
+
+        p.mu.RLock()
+        g := p.cfg.VKGroups[alias]
+        p.mu.RUnlock()
+        if g == nil {
+            writeJSONResp(w, 400, apiError{Error: "unknown group alias"})
+            return
+        }
+        gid, _ := strconv.Atoi(strings.TrimSpace(g.GroupID))
+
+        posts, err := p.listGroupPosts(gid, userToken, count)
+        if err != nil {
+            writeJSONResp(w, 500, apiError{Error: err.Error()})
+            return
+        }
+        writeJSONResp(w, 200, posts)
+        return
+
+    case r.Method == http.MethodPost && r.URL.Path == "/api/v1/wall/post":
+        var req apiPostReq
+        if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+            writeJSONResp(w, 400, apiError{Error: "bad json"})
+            return
+        }
+        req.GroupAlias = strings.TrimSpace(req.GroupAlias)
+        req.Text = strings.TrimRight(req.Text, " \n\t")
+        if req.GroupAlias == "" {
+            writeJSONResp(w, 400, apiError{Error: "group_alias required"})
+            return
+        }
+        if strings.TrimSpace(req.Text) == "" {
+            writeJSONResp(w, 400, apiError{Error: "text is empty"})
+            return
+        }
+
+        p.mu.RLock()
+        group := p.cfg.VKGroups[req.GroupAlias]
+        p.mu.RUnlock()
+        if group == nil {
+            writeJSONResp(w, 400, apiError{Error: "unknown group alias"})
+            return
+        }
+        gid, _ := strconv.Atoi(strings.TrimSpace(group.GroupID))
+
+        // правило:
+        // - текст без картинок (FileIDs==0) можно постить "по-старому" (group token или любой доступный)
+        // - если есть картинки/файлы -> ОБЯЗАТЕЛЕН user token
+        needUserToken := len(req.FileIDs) > 0
+        var userToken string
+        var err error
+        if needUserToken {
+            userToken, err = p.getVkUserTokenFor(uid)
+            if err != nil {
+                writeJSONResp(w, 400, apiError{Error: "VK user token required for attachments: " + err.Error()})
+                return
+            }
+        }
+
+        // attachments = links + uploaded photos
+        finalAtt := make([]string, 0, len(req.Links)+len(req.FileIDs))
+        for _, l := range req.Links {
+            l = strings.TrimSpace(l)
+            if l != "" {
+                finalAtt = append(finalAtt, l)
+            }
+        }
+        if len(req.FileIDs) > 0 {
+            photos, err := p.uploadMMFilesAsWallPhotos(gid, userToken, req.FileIDs)
+            if err != nil {
+                writeJSONResp(w, 500, apiError{Error: err.Error()})
+                return
+            }
+            finalAtt = append(finalAtt, photos...)
+        }
+
+        // token для wall.post:
+        // - если нет файлов: можно group token; если его нет — падаем на user/admin
+        wallToken := strings.TrimSpace(group.GroupToken)
+        if wallToken == "" || needUserToken {
+            // при наличии файлов — используем именно user token
+            if needUserToken {
+                wallToken = userToken
+            } else {
+                // текст-only, но group token нет => берём user/admin token как запас
+                wallToken, err = p.getVkUserTokenFor(uid)
+                if err != nil {
+                    writeJSONResp(w, 400, apiError{Error: "no token available: " + err.Error()})
+                    return
+                }
+            }
+        }
+
+        postID, err := p.postToGroupWall(gid, wallToken, req.Text, finalAtt)
+        if err != nil {
+            writeJSONResp(w, 500, apiError{Error: err.Error()})
+            return
+        }
+        writeJSONResp(w, 200, map[string]any{
+            "post_id":  postID,
+            "group_id": gid,
+            "link":     fmt.Sprintf("https://vk.com/wall-%d_%d", gid, postID),
+        })
+        return
+
+    case r.Method == http.MethodPost && r.URL.Path == "/api/v1/wall/edit":
+        var req apiEditReq
+        if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+            writeJSONResp(w, 400, apiError{Error: "bad json"})
+            return
+        }
+        req.GroupAlias = strings.TrimSpace(req.GroupAlias)
+        req.Text = strings.TrimRight(req.Text, " \n\t")
+        if req.GroupAlias == "" || req.PostID <= 0 {
+            writeJSONResp(w, 400, apiError{Error: "group_alias and post_id required"})
+            return
+        }
+        if strings.TrimSpace(req.Text) == "" {
+            writeJSONResp(w, 400, apiError{Error: "text is empty"})
+            return
+        }
+
+        // ВСЕГДА user token для edit (по твоему требованию)
+        userToken, err := p.getVkUserTokenFor(uid)
+        if err != nil {
+            writeJSONResp(w, 400, apiError{Error: "VK user token required for edit: " + err.Error()})
+            return
+        }
+
+        p.mu.RLock()
+        group := p.cfg.VKGroups[req.GroupAlias]
+        p.mu.RUnlock()
+        if group == nil {
+            writeJSONResp(w, 400, apiError{Error: "unknown group alias"})
+            return
+        }
+        gid, _ := strconv.Atoi(strings.TrimSpace(group.GroupID))
+
+        finalAtt := make([]string, 0, len(req.Links)+len(req.FileIDs))
+        for _, l := range req.Links {
+            l = strings.TrimSpace(l)
+            if l != "" {
+                finalAtt = append(finalAtt, l)
+            }
+        }
+        if len(req.FileIDs) > 0 {
+            photos, err := p.uploadMMFilesAsWallPhotos(gid, userToken, req.FileIDs)
+            if err != nil {
+                writeJSONResp(w, 500, apiError{Error: err.Error()})
+                return
+            }
+            finalAtt = append(finalAtt, photos...)
+        }
+
+        newID, err := p.editGroupWallPost(gid, userToken, req.PostID, req.Text, finalAtt)
+        if err != nil {
+            writeJSONResp(w, 500, apiError{Error: err.Error()})
+            return
+        }
+        writeJSONResp(w, 200, map[string]any{
+            "post_id":  newID,
+            "group_id": gid,
+            "link":     fmt.Sprintf("https://vk.com/wall-%d_%d", gid, newID),
+        })
+        return
+    }
+
+    writeJSONResp(w, 404, apiError{Error: "not found"})
+}
+
 
 // ===== main entry point =====
 
