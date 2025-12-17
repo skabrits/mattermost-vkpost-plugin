@@ -1,0 +1,1212 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mattermost/mattermost/server/public/model"
+	"github.com/mattermost/mattermost/server/public/plugin"
+)
+
+// ===== plugin configuration from Mattermost settings =====
+
+type configuration struct {
+	ConfigFilePath string
+}
+
+// ===== internal config.json structures =====
+
+type Plugin struct {
+	plugin.MattermostPlugin
+
+	confPath string
+	mu       sync.RWMutex
+	cfg      *Config
+	httpc    *http.Client
+}
+
+type Config struct {
+	LogPath          string              `json:"log_path"`
+	AdminUserToken   string              `json:"admin_user_token"`   // refresh_token (optional if AdminAccessToken set)
+	AdminAccessToken string              `json:"admin_access_token"` // ready access_token (optional if AdminUserToken set)
+	VKGroups         map[string]*VKGroup `json:"vk_groups"`
+	Users            map[string]*User    `json:"users"`
+}
+
+type VKGroup struct {
+	GroupID    string `json:"group_id"`
+	GroupToken string `json:"group_token,omitempty"` // group token, optional
+}
+
+type User struct {
+	Username string `json:"username"`
+	UserID   string `json:"user_id"`
+	Admin    bool   `json:"admin"`
+}
+
+// ===== VK API constants / types =====
+
+const (
+	vkAPIBaseURL    = "https://api.vk.com/method"
+	vkAPIVersion    = "5.131"
+	vkOAuthTokenURL = "https://id.vk.com/oauth2/auth"
+)
+
+type VkApiError struct {
+	Code int
+	Msg  string
+}
+
+func (e *VkApiError) Error() string {
+	if e.Code != 0 {
+		return fmt.Sprintf("VK API error %d: %s", e.Code, e.Msg)
+	}
+	return e.Msg
+}
+
+type vkError struct {
+	ErrorCode int    `json:"error_code"`
+	ErrorMsg  string `json:"error_msg"`
+}
+
+type vkEnvelope struct {
+	Response json.RawMessage `json:"response"`
+	Error    *vkError        `json:"error"`
+}
+
+type oauthResponse struct {
+	AccessToken      string `json:"access_token"`
+	RefreshToken     string `json:"refresh_token"`
+	ExpiresIn        int    `json:"expires_in"`
+	Error            string `json:"error"`
+	ErrorDescription string `json:"error_description"`
+}
+
+type wallUploadServerResponse struct {
+	UploadURL string `json:"upload_url"`
+}
+
+type uploadResult struct {
+	Photo  string `json:"photo"`
+	Server int    `json:"server"`
+	Hash   string `json:"hash"`
+}
+
+type savedPhoto struct {
+	ID      int `json:"id"`
+	OwnerID int `json:"owner_id"`
+}
+
+type wallPost struct {
+	ID   int    `json:"id"`
+	Text string `json:"text"`
+}
+
+type wallGetResponse struct {
+	Count int        `json:"count"`
+	Items []wallPost `json:"items"`
+}
+
+// ===== Mattermost plugin lifecycle =====
+
+func (p *Plugin) OnConfigurationChange() error {
+	var c configuration
+	if err := p.API.LoadPluginConfiguration(&c); err != nil {
+		return err
+	}
+	p.confPath = strings.TrimSpace(c.ConfigFilePath)
+	return nil
+}
+
+func (p *Plugin) OnActivate() error {
+	if err := p.OnConfigurationChange(); err != nil {
+		return err
+	}
+	if p.confPath == "" {
+		return errors.New("ConfigFilePath is empty in plugin settings")
+	}
+	if err := p.ensureConfig(); err != nil {
+		return err
+	}
+
+	p.httpc = &http.Client{Timeout: 60 * time.Second}
+
+	commands := []struct {
+		trigger string
+		help    string
+	}{
+		{"vk_post", "/vk_post <group_alias> <message> [attachments...] — отправить пост в группу VK"},
+		{"vk_list_posts", "/vk_list_posts <group_alias> [count] — показать последние посты в группе VK"},
+		{"vk_edit_post", "/vk_edit_post <group_alias> <post_id> <message> [attachments...] — отредактировать пост в группе VK"},
+
+		{"vk_add_user", "/vk_add_user <username> — добавить пользователя (админ)"},
+		{"vk_remove_user", "/vk_remove_user <username|id> — удалить пользователя (админ)"},
+		{"vk_list_users", "/vk_list_users — список пользователей (админ)"},
+
+		{"vk_add_group", "/vk_add_group <alias> <group_id> [group_token] — добавить группу VK (админ)"},
+		{"vk_remove_group", "/vk_remove_group <alias> — удалить группу VK (админ)"},
+		{"vk_list_groups", "/vk_list_groups — список групп VK (админ)"},
+
+		{"vk_show_log", "/vk_show_log [n] — показать последние n строк лога (админ)"},
+	}
+	for _, c := range commands {
+		if err := p.registerCommand(c.trigger, c.help); err != nil {
+			return err
+		}
+	}
+
+	p.API.LogInfo("vkpost plugin activated")
+	return nil
+}
+
+// ===== config file load / write =====
+
+func (p *Plugin) ensureConfig() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(p.confPath), 0o755); err != nil {
+		return fmt.Errorf("mkdir config dir: %w", err)
+	}
+
+	if _, err := os.Stat(p.confPath); os.IsNotExist(err) {
+		def := &Config{
+			LogPath:          filepath.Join(filepath.Dir(p.confPath), "vkpost.log"),
+			AdminUserToken:   "",
+			AdminAccessToken: "",
+			VKGroups:         map[string]*VKGroup{},
+			Users:            map[string]*User{},
+		}
+		if err := writeJSON(p.confPath, def); err != nil {
+			return err
+		}
+		p.cfg = def
+		return nil
+	}
+
+	var cfg Config
+	if err := readJSON(p.confPath, &cfg); err != nil {
+		return err
+	}
+	if cfg.VKGroups == nil {
+		cfg.VKGroups = map[string]*VKGroup{}
+	}
+	if cfg.Users == nil {
+		cfg.Users = map[string]*User{}
+	}
+	p.cfg = &cfg
+	return nil
+}
+
+func readJSON(path string, v any) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
+func writeJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o644)
+}
+
+// ===== logging =====
+
+func (p *Plugin) logf(format string, args ...any) {
+	msg := fmt.Sprintf(time.Now().Format(time.RFC3339)+" "+format+"\n", args...)
+	p.API.LogInfo(msg)
+
+	p.mu.RLock()
+	logPath := ""
+	if p.cfg != nil {
+		logPath = p.cfg.LogPath
+	}
+	p.mu.RUnlock()
+
+	if logPath == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err == nil {
+		defer f.Close()
+		_, _ = f.WriteString(msg)
+	}
+}
+
+func (p *Plugin) riskyLogf(format string, args ...any) {
+	// То же самое, но без RLock вокруг cfg (используем там, где уже держим Lock)
+	msg := fmt.Sprintf(time.Now().Format(time.RFC3339)+" "+format+"\n", args...)
+	p.API.LogInfo(msg)
+
+	logPath := ""
+	if p.cfg != nil {
+		logPath = p.cfg.LogPath
+	}
+	if logPath == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err == nil {
+		defer f.Close()
+		_, _ = f.WriteString(msg)
+	}
+}
+
+// ===== command registration =====
+
+func (p *Plugin) registerCommand(trigger, help string) error {
+	cmd := &model.Command{
+		Trigger:          trigger,
+		AutoComplete:     true,
+		AutoCompleteDesc: help,
+		AutoCompleteHint: "",
+	}
+	return p.API.RegisterCommand(cmd)
+}
+
+// ===== command dispatch =====
+
+func (p *Plugin) ExecuteCommand(c *plugin.Context, args *model.CommandArgs) (*model.CommandResponse, *model.AppError) {
+	trigger := strings.TrimPrefix(strings.SplitN(args.Command, " ", 2)[0], "/")
+	text := strings.TrimSpace(strings.TrimPrefix(args.Command, "/"+trigger))
+	p.logf("REQ trigger=%s user=%s text=%q", trigger, args.UserId, text)
+
+	switch trigger {
+	case "vk_post":
+		return p.handleVkPost(args, text)
+	case "vk_list_posts":
+		return p.handleVkListPosts(args, text)
+	case "vk_edit_post":
+		return p.handleVkEditPost(args, text)
+
+	case "vk_add_user":
+		return p.handleAddUser(args, text)
+	case "vk_remove_user":
+		return p.handleRemoveUser(args, text)
+	case "vk_list_users":
+		return p.handleListUsers(args)
+
+	case "vk_add_group":
+		return p.handleAddGroup(args, text)
+	case "vk_remove_group":
+		return p.handleRemoveGroup(args, text)
+	case "vk_list_groups":
+		return p.handleListGroups(args)
+
+	case "vk_show_log":
+		return p.handleShowLog(args, text)
+
+	default:
+		return &model.CommandResponse{
+			ResponseType: model.CommandResponseTypeEphemeral,
+			Text:         "Unknown command",
+			ChannelId:    args.ChannelId,
+		}, nil
+	}
+}
+
+// ===== user / group helpers =====
+
+func (p *Plugin) isAdmin(userID string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.cfg == nil {
+		return false
+	}
+	if u := p.cfg.Users[userID]; u != nil {
+		return u.Admin
+	}
+	return false
+}
+
+// ensures that user is present in cfg.Users – no auto-registration
+func (p *Plugin) ensureKnownUser(userID string) (*User, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.cfg == nil {
+		return nil, errors.New("конфиг не загружен")
+	}
+	u := p.cfg.Users[userID]
+	if u == nil {
+		return nil, fmt.Errorf("Вы не добавлены в список разрешённых пользователей. Обратитесь к администратору.")
+	}
+	return u, nil
+}
+
+func (p *Plugin) withConfig(edit func(*Config) error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cfg == nil {
+		return errors.New("config not loaded")
+	}
+	if err := edit(p.cfg); err != nil {
+		return err
+	}
+	return writeJSON(p.confPath, p.cfg)
+}
+
+// find user by id or username and apply fn
+func (p *Plugin) findUserAndDo(cid string, target string, fn func(*User, *Config) error, okPrefix string) (*model.CommandResponse, *model.AppError) {
+	var out string
+	err := p.withConfig(func(cfg *Config) error {
+		// by id
+		if u := cfg.Users[target]; u != nil {
+			if err := fn(u, cfg); err != nil {
+				return err
+			}
+			out = okPrefix + u.Username
+			return nil
+		}
+		// by username
+		for _, u := range cfg.Users {
+			if u.Username == target {
+				if err := fn(u, cfg); err != nil {
+					return err
+				}
+				out = okPrefix + u.Username
+				return nil
+			}
+		}
+		return fmt.Errorf("пользователь не найден")
+	})
+	if err != nil {
+		return resp("Ошибка: "+err.Error(), cid), nil
+	}
+	return resp(out, cid), nil
+}
+
+// ===== admin commands: users =====
+
+func (p *Plugin) handleAddUser(args *model.CommandArgs, text string) (*model.CommandResponse, *model.AppError) {
+	if !p.isAdmin(args.UserId) {
+		return resp("Доступ только для администратора.", args.ChannelId), nil
+	}
+	parts := fields(text)
+	if len(parts) != 1 {
+		return resp("Синтаксис: /vk_add_user <username>", args.ChannelId), nil
+	}
+	username := strings.TrimSpace(parts[0])
+	if username == "" {
+		return resp("Синтаксис: /vk_add_user <username>", args.ChannelId), nil
+	}
+	mmUser, appErr := p.API.GetUserByUsername(username)
+	if appErr != nil {
+		return resp("Пользователь не найден в Mattermost: "+username, args.ChannelId), nil
+	}
+	err := p.withConfig(func(cfg *Config) error {
+		if cfg.Users == nil {
+			cfg.Users = map[string]*User{}
+		}
+		if _, exists := cfg.Users[mmUser.Id]; exists {
+			return fmt.Errorf("пользователь уже добавлен")
+		}
+		cfg.Users[mmUser.Id] = &User{
+			Username: mmUser.Username,
+			UserID:   mmUser.Id,
+			Admin:    false,
+		}
+		return nil
+	})
+	if err != nil {
+		return resp("Ошибка: "+err.Error(), args.ChannelId), nil
+	}
+	return resp("Добавлен пользователь: "+username, args.ChannelId), nil
+}
+
+func (p *Plugin) handleRemoveUser(args *model.CommandArgs, text string) (*model.CommandResponse, *model.AppError) {
+	if !p.isAdmin(args.UserId) {
+		return resp("Доступ только для администратора.", args.ChannelId), nil
+	}
+	parts := fields(text)
+	if len(parts) != 1 {
+		return resp("Синтаксис: /vk_remove_user <username|id>", args.ChannelId), nil
+	}
+	target := parts[0]
+	return p.findUserAndDo(args.ChannelId, target, func(u *User, cfg *Config) error {
+		delete(cfg.Users, u.UserID)
+		return nil
+	}, "Удалён пользователь ")
+}
+
+func (p *Plugin) handleListUsers(args *model.CommandArgs) (*model.CommandResponse, *model.AppError) {
+	if !p.isAdmin(args.UserId) {
+		return resp("Доступ только для администратора.", args.ChannelId), nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.cfg == nil || len(p.cfg.Users) == 0 {
+		return resp("Пользователи ещё не настроены.", args.ChannelId), nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Пользователи (%d):\n", len(p.cfg.Users))
+	for _, u := range p.cfg.Users {
+		fmt.Fprintf(&b, "- %s (id=%s) admin=%v\n", u.Username, u.UserID, u.Admin)
+	}
+	return resp(b.String(), args.ChannelId), nil
+}
+
+// ===== admin commands: vk groups =====
+
+func (p *Plugin) handleAddGroup(args *model.CommandArgs, text string) (*model.CommandResponse, *model.AppError) {
+	if !p.isAdmin(args.UserId) {
+		return resp("Доступ только для администратора.", args.ChannelId), nil
+	}
+	parts := fields(text)
+	if len(parts) < 2 || len(parts) > 3 {
+		return resp("Синтаксис: /vk_add_group <alias> <group_id> [group_token]", args.ChannelId), nil
+	}
+	alias := parts[0]
+	groupID := parts[1]
+	if alias == "" || groupID == "" {
+		return resp("Синтаксис: /vk_add_group <alias> <group_id> [group_token]", args.ChannelId), nil
+	}
+	if _, err := strconv.Atoi(groupID); err != nil {
+		return resp("group_id должен быть числом.", args.ChannelId), nil
+	}
+	var groupToken string
+	if len(parts) == 3 {
+		groupToken = parts[2]
+	}
+	err := p.withConfig(func(cfg *Config) error {
+		if cfg.VKGroups == nil {
+			cfg.VKGroups = map[string]*VKGroup{}
+		}
+		if _, exists := cfg.VKGroups[alias]; exists {
+			return fmt.Errorf("группа с alias %q уже существует", alias)
+		}
+		cfg.VKGroups[alias] = &VKGroup{
+			GroupID:    groupID,
+			GroupToken: groupToken,
+		}
+		return nil
+	})
+	if err != nil {
+		return resp("Ошибка: "+err.Error(), args.ChannelId), nil
+	}
+	return resp(fmt.Sprintf("Добавлена группа %s (id=%s)", alias, groupID), args.ChannelId), nil
+}
+
+func (p *Plugin) handleRemoveGroup(args *model.CommandArgs, text string) (*model.CommandResponse, *model.AppError) {
+	if !p.isAdmin(args.UserId) {
+		return resp("Доступ только для администратора.", args.ChannelId), nil
+	}
+	parts := fields(text)
+	if len(parts) != 1 {
+		return resp("Синтаксис: /vk_remove_group <alias>", args.ChannelId), nil
+	}
+	alias := parts[0]
+	err := p.withConfig(func(cfg *Config) error {
+		if cfg.VKGroups == nil {
+			cfg.VKGroups = map[string]*VKGroup{}
+		}
+		if _, ok := cfg.VKGroups[alias]; !ok {
+			return fmt.Errorf("группа с alias %q не найдена", alias)
+		}
+		delete(cfg.VKGroups, alias)
+		return nil
+	})
+	if err != nil {
+		return resp("Ошибка: "+err.Error(), args.ChannelId), nil
+	}
+	return resp("Удалена группа: "+alias, args.ChannelId), nil
+}
+
+func (p *Plugin) handleListGroups(args *model.CommandArgs) (*model.CommandResponse, *model.AppError) {
+	if !p.isAdmin(args.UserId) {
+		return resp("Доступ только для администратора.", args.ChannelId), nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.cfg == nil || len(p.cfg.VKGroups) == 0 {
+		return resp("Группы VK не настроены.", args.ChannelId), nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Группы VK (%d):\n", len(p.cfg.VKGroups))
+	for alias, g := range p.cfg.VKGroups {
+		hasToken := g.GroupToken != ""
+		fmt.Fprintf(&b, "- %s: id=%s, group_token=%v\n", alias, g.GroupID, hasToken)
+	}
+	return resp(b.String(), args.ChannelId), nil
+}
+
+// ===== admin log command =====
+
+func (p *Plugin) handleShowLog(args *model.CommandArgs, text string) (*model.CommandResponse, *model.AppError) {
+	if !p.isAdmin(args.UserId) {
+		return resp("Доступ только для администратора.", args.ChannelId), nil
+	}
+	n := 100
+	if t := strings.TrimSpace(text); t != "" {
+		if v, err := strconv.Atoi(t); err == nil && v > 0 {
+			n = v
+		}
+	}
+
+	p.mu.RLock()
+	logPath := ""
+	if p.cfg != nil {
+		logPath = p.cfg.LogPath
+	}
+	p.mu.RUnlock()
+	if logPath == "" {
+		return resp("Лог не настроен.", args.ChannelId), nil
+	}
+
+	lines, err := tailLastLines(logPath, n)
+	if err != nil {
+		return resp("Ошибка чтения лога: "+err.Error(), args.ChannelId), nil
+	}
+	return resp("```\n"+strings.Join(lines, "\n")+"\n```", args.ChannelId), nil
+}
+
+// ===== VK post / list / edit commands =====
+
+func (p *Plugin) handleVkPost(args *model.CommandArgs, text string) (*model.CommandResponse, *model.AppError) {
+	if _, err := p.ensureKnownUser(args.UserId); err != nil {
+		return resp(err.Error(), args.ChannelId), nil
+	}
+	parts := fields(text)
+	if len(parts) < 2 {
+		return resp("Синтаксис: /vk_post <group_alias> <message> [attachments...]", args.ChannelId), nil
+	}
+	alias := parts[0]
+	message := parts[1]
+	if strings.TrimSpace(message) == "" {
+		return resp("Текст поста пустой.", args.ChannelId), nil
+	}
+
+	var imageSources []string
+	var attachments []string
+	if len(parts) > 2 {
+		for _, t := range parts[2:] {
+			p.logf("attach=%s", t)
+			if strings.HasPrefix(t, "http://") || strings.HasPrefix(t, "https://") {
+				imageSources = append(imageSources, t)
+			} else {
+				attachments = append(attachments, t)
+			}
+		}
+	}
+
+	postID, groupID, err := p.vkPostOrEdit(alias, 0, message, imageSources, attachments)
+	if err != nil {
+		var vkErr *VkApiError
+		if errors.As(err, &vkErr) {
+			return resp("VK API вернул ошибку: "+vkErr.Error(), args.ChannelId), nil
+		}
+		return resp("Ошибка при отправке поста: "+err.Error(), args.ChannelId), nil
+	}
+	link := fmt.Sprintf("https://vk.com/wall-%d_%d", groupID, postID)
+	p.logf("VK POST user=%s group_alias=%s group_id=%d post_id=%d", args.UserId, alias, groupID, postID)
+	return resp("Пост создан: "+link, args.ChannelId), nil
+}
+
+func (p *Plugin) handleVkListPosts(args *model.CommandArgs, text string) (*model.CommandResponse, *model.AppError) {
+	if _, err := p.ensureKnownUser(args.UserId); err != nil {
+		return resp(err.Error(), args.ChannelId), nil
+	}
+	parts := fields(text)
+	if len(parts) < 1 {
+		return resp("Синтаксис: /vk_list_posts <group_alias> [count]", args.ChannelId), nil
+	}
+	alias := parts[0]
+	count := 10
+	if len(parts) >= 2 {
+		if v, err := strconv.Atoi(parts[1]); err == nil && v > 0 && v <= 100 {
+			count = v
+		}
+	}
+
+	// snapshot config
+	p.mu.RLock()
+	if p.cfg == nil {
+		p.mu.RUnlock()
+		return resp("config не загружен", args.ChannelId), nil
+	}
+	group, ok := p.cfg.VKGroups[alias]
+	adminAccessToken := p.cfg.AdminAccessToken
+	adminUserToken := p.cfg.AdminUserToken
+	p.mu.RUnlock()
+
+	if !ok || group == nil {
+		return resp("Неизвестная группа alias: "+alias, args.ChannelId), nil
+	}
+	gid, err := strconv.Atoi(strings.TrimSpace(group.GroupID))
+	if err != nil || gid <= 0 {
+		return resp(fmt.Sprintf("Некорректный group_id для %s: %q", alias, group.GroupID), args.ChannelId), nil
+	}
+
+	// choose token: group token if present, else admin token
+	token := group.GroupToken
+	if token == "" {
+		if adminAccessToken != "" {
+			token = adminAccessToken
+		} else if adminUserToken != "" {
+			token, err = p.ensureAdminAccessToken("читать wall.get")
+			if err != nil {
+				return resp("Ошибка токена администратора: "+err.Error(), args.ChannelId), nil
+			}
+		} else {
+			return resp("Не настроен ни group_token для группы, ни admin_access_token/admin_user_token", args.ChannelId), nil
+		}
+	}
+
+	posts, err := p.listGroupPosts(gid, token, count)
+	if err != nil {
+		var vkErr *VkApiError
+		if errors.As(err, &vkErr) {
+			return resp("VK API вернул ошибку: "+vkErr.Error(), args.ChannelId), nil
+		}
+		return resp("Ошибка при получении постов: "+err.Error(), args.ChannelId), nil
+	}
+	if len(posts) == 0 {
+		return resp("В группе пока нет постов.", args.ChannelId), nil
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Последние %d постов для %s:\n", len(posts), alias)
+	for _, wp := range posts {
+		text := wp.Text
+		runes := []rune(text)
+		if len(runes) > 80 {
+			text = string(runes[:80]) + "…"
+		}
+		text = strings.ReplaceAll(text, "\n", " ")
+		fmt.Fprintf(&b, "- id=%d: %s\n", wp.ID, text)
+	}
+	return resp(b.String(), args.ChannelId), nil
+}
+
+func (p *Plugin) handleVkEditPost(args *model.CommandArgs, text string) (*model.CommandResponse, *model.AppError) {
+	if _, err := p.ensureKnownUser(args.UserId); err != nil {
+		return resp(err.Error(), args.ChannelId), nil
+	}
+	parts := fields(text)
+	if len(parts) < 3 {
+		return resp("Синтаксис: /vk_edit_post <group_alias> <post_id> <message> [attachments...]", args.ChannelId), nil
+	}
+	alias := parts[0]
+	postID, err := strconv.Atoi(parts[1])
+	if err != nil || postID <= 0 {
+		return resp("post_id должен быть положительным числом", args.ChannelId), nil
+	}
+	message := parts[2]
+	if strings.TrimSpace(message) == "" {
+		return resp("Текст поста пустой.", args.ChannelId), nil
+	}
+
+	var imageSources []string
+	var attachments []string
+	if len(parts) > 3 {
+		for _, t := range parts[3:] {
+			if strings.HasPrefix(t, "http://") || strings.HasPrefix(t, "https://") {
+				imageSources = append(imageSources, t)
+			} else {
+				attachments = append(attachments, t)
+			}
+		}
+	}
+
+	newPostID, groupID, err := p.vkPostOrEdit(alias, postID, message, imageSources, attachments)
+	if err != nil {
+		var vkErr *VkApiError
+		if errors.As(err, &vkErr) {
+			return resp("VK API вернул ошибку: "+vkErr.Error(), args.ChannelId), nil
+		}
+		return resp("Ошибка при редактировании поста: "+err.Error(), args.ChannelId), nil
+	}
+	link := fmt.Sprintf("https://vk.com/wall-%d_%d", groupID, newPostID)
+	p.logf("VK EDIT user=%s group_alias=%s group_id=%d post_id=%d", args.UserId, alias, groupID, newPostID)
+	return resp("Пост отредактирован: "+link, args.ChannelId), nil
+}
+
+// ===== VK HTTP helpers =====
+
+func (p *Plugin) vkRequest(method string, params url.Values) (json.RawMessage, error) {
+	endpoint := fmt.Sprintf("%s/%s", vkAPIBaseURL, method)
+
+	client := p.httpc
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+		p.httpc = client
+	}
+
+	resp, err := client.PostForm(endpoint, params)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("VK API HTTP %d: %s", resp.StatusCode, string(body))
+	}
+
+	var env vkEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil, err
+	}
+	if env.Error != nil {
+		return nil, &VkApiError{
+			Code: env.Error.ErrorCode,
+			Msg:  env.Error.ErrorMsg,
+		}
+	}
+	return env.Response, nil
+}
+
+func (p *Plugin) loadBinaryFromSource(source string) ([]byte, error) {
+	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
+		client := p.httpc
+		if client == nil {
+			client = &http.Client{Timeout: 30 * time.Second}
+			p.httpc = client
+		}
+		resp, err := client.Get(source)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			body, _ := io.ReadAll(resp.Body)
+			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
+		}
+		return io.ReadAll(resp.Body)
+	}
+	// локальный путь (теоретически)
+	return os.ReadFile(source)
+}
+
+func (p *Plugin) uploadPhotosForWall(groupID int, accessToken string, imageSources []string) ([]string, error) {
+	if len(imageSources) == 0 {
+		return nil, nil
+	}
+
+	params := url.Values{}
+	params.Set("group_id", strconv.Itoa(groupID))
+	params.Set("access_token", accessToken)
+	params.Set("v", vkAPIVersion)
+
+	raw, err := p.vkRequest("photos.getWallUploadServer", params)
+	if err != nil {
+		return nil, err
+	}
+
+	var srv wallUploadServerResponse
+	if err := json.Unmarshal(raw, &srv); err != nil {
+		return nil, err
+	}
+	if srv.UploadURL == "" {
+		return nil, fmt.Errorf("photos.getWallUploadServer не вернул upload_url")
+	}
+
+	client := p.httpc
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+		p.httpc = client
+	}
+
+	var attachments []string
+	for _, src := range imageSources {
+		data, err := p.loadBinaryFromSource(src)
+		if err != nil {
+			return nil, fmt.Errorf("не удалось загрузить %s: %w", src, err)
+		}
+
+		var buf bytes.Buffer
+		writer := multipart.NewWriter(&buf)
+		part, err := writer.CreateFormFile("photo", "image.jpg")
+		if err != nil {
+			return nil, err
+		}
+		if _, err := part.Write(data); err != nil {
+			return nil, err
+		}
+		if err := writer.Close(); err != nil {
+			return nil, err
+		}
+
+		req, err := http.NewRequest(http.MethodPost, srv.UploadURL, &buf)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", writer.FormDataContentType())
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("сервер загрузки фото HTTP %d: %s", resp.StatusCode, string(body))
+		}
+
+		var up uploadResult
+		if err := json.Unmarshal(body, &up); err != nil {
+			return nil, fmt.Errorf("неожиданный ответ сервера загрузки фото: %w: %s", err, string(body))
+		}
+		if up.Photo == "" || up.Server == 0 || up.Hash == "" {
+			return nil, fmt.Errorf("неожиданный ответ сервера загрузки фото: %s", string(body))
+		}
+
+		saveParams := url.Values{}
+		saveParams.Set("group_id", strconv.Itoa(groupID))
+		saveParams.Set("photo", up.Photo)
+		saveParams.Set("server", strconv.Itoa(up.Server))
+		saveParams.Set("hash", up.Hash)
+		saveParams.Set("access_token", accessToken)
+		saveParams.Set("v", vkAPIVersion)
+
+		rawSave, err := p.vkRequest("photos.saveWallPhoto", saveParams)
+		if err != nil {
+			return nil, err
+		}
+
+		var photos []savedPhoto
+		if err := json.Unmarshal(rawSave, &photos); err != nil {
+			return nil, fmt.Errorf("photos.saveWallPhoto decode: %w", err)
+		}
+		if len(photos) == 0 {
+			return nil, fmt.Errorf("VK API не вернул данные о сохранённом фото")
+		}
+		ph := photos[0]
+		attachments = append(attachments, fmt.Sprintf("photo%d_%d", ph.OwnerID, ph.ID))
+	}
+
+	return attachments, nil
+}
+
+func (p *Plugin) postToGroupWall(groupID int, token string, message string, attachments []string) (int, error) {
+	ownerID := -groupID
+	params := url.Values{}
+	params.Set("owner_id", strconv.Itoa(ownerID))
+	params.Set("from_group", "1")
+	params.Set("message", message)
+	params.Set("access_token", token)
+	params.Set("v", vkAPIVersion)
+	if len(attachments) > 0 {
+		params.Set("attachments", strings.Join(attachments, ","))
+	}
+
+	raw, err := p.vkRequest("wall.post", params)
+	if err != nil {
+		return 0, err
+	}
+
+	var resp struct {
+		PostID int `json:"post_id"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return 0, fmt.Errorf("wall.post decode: %w", err)
+	}
+	if resp.PostID == 0 {
+		return 0, fmt.Errorf("wall.post вернул пустой post_id")
+	}
+	return resp.PostID, nil
+}
+
+func (p *Plugin) editGroupWallPost(groupID int, token string, postID int, message string, attachments []string) (int, error) {
+	ownerID := -groupID
+	params := url.Values{}
+	params.Set("owner_id", strconv.Itoa(ownerID))
+	params.Set("post_id", strconv.Itoa(postID))
+	params.Set("message", message)
+	params.Set("access_token", token)
+	params.Set("v", vkAPIVersion)
+	if len(attachments) > 0 {
+		params.Set("attachments", strings.Join(attachments, ","))
+	}
+
+	raw, err := p.vkRequest("wall.edit", params)
+	if err != nil {
+		return 0, err
+	}
+
+	// Иногда возвращает {"post_id": N}
+	var resp struct {
+		PostID int `json:"post_id"`
+	}
+	if err := json.Unmarshal(raw, &resp); err == nil && resp.PostID != 0 {
+		return resp.PostID, nil
+	}
+
+	// Иногда просто 1
+	var simple int
+	if err := json.Unmarshal(raw, &simple); err == nil && simple == 1 {
+		return postID, nil
+	}
+
+	return postID, nil
+}
+
+func (p *Plugin) listGroupPosts(groupID int, token string, count int) ([]wallPost, error) {
+	if count <= 0 {
+		count = 10
+	}
+	if count > 100 {
+		count = 100
+	}
+	params := url.Values{}
+	params.Set("owner_id", strconv.Itoa(-groupID))
+	params.Set("count", strconv.Itoa(count))
+	params.Set("access_token", token)
+	params.Set("v", vkAPIVersion)
+
+	raw, err := p.vkRequest("wall.get", params)
+	if err != nil {
+		return nil, err
+	}
+
+	var resp wallGetResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Items, nil
+}
+
+func (p *Plugin) refreshAccessToken(refreshToken, clientID, clientSecret string) (string, string, int, error) {
+	data := url.Values{}
+	data.Set("grant_type", "refresh_token")
+	data.Set("refresh_token", refreshToken)
+	data.Set("client_id", clientID)
+	data.Set("client_secret", clientSecret)
+
+	req, err := http.NewRequest(http.MethodPost, vkOAuthTokenURL, strings.NewReader(data.Encode()))
+	if err != nil {
+		return "", "", 0, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	client := p.httpc
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+		p.httpc = client
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", 0, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", "", 0, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", 0, fmt.Errorf("VK OAuth HTTP %d: %s", resp.StatusCode, string(body))
+	}
+
+	var o oauthResponse
+	if err := json.Unmarshal(body, &o); err != nil {
+		return "", "", 0, err
+	}
+	if o.Error != "" {
+		return "", "", 0, &VkApiError{
+			Msg: fmt.Sprintf("VK OAuth error %s: %s", o.Error, o.ErrorDescription),
+		}
+	}
+	if o.AccessToken == "" {
+		return "", "", 0, &VkApiError{
+			Msg: "VK OAuth не вернул access_token при обновлении по refresh_token.",
+		}
+	}
+	return o.AccessToken, o.RefreshToken, o.ExpiresIn, nil
+}
+
+// ensure we have a working admin access_token (from config or refreshed from admin_user_token)
+func (p *Plugin) ensureAdminAccessToken(reason string) (string, error) {
+	var token string
+	err := p.withConfig(func(cfg *Config) error {
+		if cfg.AdminAccessToken != "" {
+			token = cfg.AdminAccessToken
+			return nil
+		}
+		if cfg.AdminUserToken == "" {
+			return fmt.Errorf("нужен admin_access_token или admin_user_token, чтобы %s", reason)
+		}
+		clientID := os.Getenv("VK_OAUTH_CLIENT_ID")
+		clientSecret := os.Getenv("VK_OAUTH_CLIENT_SECRET")
+		if clientID == "" || clientSecret == "" {
+			return fmt.Errorf("нужны VK_OAUTH_CLIENT_ID и VK_OAUTH_CLIENT_SECRET, чтобы %s", reason)
+		}
+		acc, newRef, _, err := p.refreshAccessToken(cfg.AdminUserToken, clientID, clientSecret)
+		if err != nil {
+			return err
+		}
+		cfg.AdminAccessToken = acc
+		token = acc
+		if newRef != "" && newRef != cfg.AdminUserToken {
+			p.riskyLogf("ВНИМАНИЕ: VK выдал новый admin refresh_token. "+
+				"Обновите admin_user_token в config.json на значение ниже:\n%s", newRef)
+			cfg.AdminUserToken = newRef
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// post or edit to group by alias
+func (p *Plugin) vkPostOrEdit(alias string, editPostID int, message string, imageSources, attachments []string) (int, int, error) {
+	// snapshot config
+	p.mu.RLock()
+	if p.cfg == nil {
+		p.mu.RUnlock()
+		return 0, 0, errors.New("config not loaded")
+	}
+	group, ok := p.cfg.VKGroups[alias]
+	adminAccessToken := p.cfg.AdminAccessToken
+	adminUserToken := p.cfg.AdminUserToken
+	p.mu.RUnlock()
+
+	if !ok || group == nil {
+		return 0, 0, fmt.Errorf("неизвестная группа с alias %q", alias)
+	}
+	gid, err := strconv.Atoi(strings.TrimSpace(group.GroupID))
+	if err != nil || gid <= 0 {
+		return 0, 0, fmt.Errorf("некорректный group_id для %s: %q", alias, group.GroupID)
+	}
+
+	needUserToken := len(imageSources) > 0 || group.GroupToken == ""
+
+	var userToken string
+	if needUserToken {
+		if adminAccessToken != "" {
+			userToken = adminAccessToken
+		} else if adminUserToken != "" {
+			userToken, err = p.ensureAdminAccessToken("вызвать VK API для постинга")
+			if err != nil {
+				return 0, 0, err
+			}
+		} else {
+			return 0, 0, fmt.Errorf("не настроен admin_access_token или admin_user_token")
+		}
+	}
+
+	finalAttachments := append([]string{}, attachments...)
+	if len(imageSources) > 0 {
+		uploaded, err := p.uploadPhotosForWall(gid, userToken, imageSources)
+		if err != nil {
+			return 0, 0, err
+		}
+		finalAttachments = append(finalAttachments, uploaded...)
+	}
+
+	wallToken := group.GroupToken
+	if needUserToken {
+		wallToken = userToken
+	}
+	if wallToken == "" {
+		return 0, 0, errors.New("нет подходящего токена для wall.post / wall.edit")
+	}
+
+	var postID int
+	if editPostID > 0 {
+		postID, err = p.editGroupWallPost(gid, wallToken, editPostID, message, finalAttachments)
+	} else {
+		postID, err = p.postToGroupWall(gid, wallToken, message, finalAttachments)
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	return postID, gid, nil
+}
+
+// ===== misc helpers =====
+
+func fields(s string) []string {
+	f := strings.Fields(s)
+	out := make([]string, 0, len(f))
+
+	var buf []rune
+	inQ := false
+	for _, r := range s {
+		switch r {
+		case '"':
+			if inQ {
+				out = append(out, strings.TrimSpace(string(buf)))
+				buf = buf[:0]
+				inQ = false
+			} else {
+				inQ = true
+			}
+		case ' ':
+			if inQ {
+				buf = append(buf, r)
+			} else if len(buf) > 0 {
+				out = append(out, strings.TrimSpace(string(buf)))
+				buf = buf[:0]
+			}
+		default:
+			buf = append(buf, r)
+		}
+	}
+	if len(buf) > 0 {
+		out = append(out, strings.TrimSpace(string(buf)))
+	}
+	if len(out) == 0 {
+		return f // fallback
+	}
+	return out
+}
+
+func resp(text string, cid string) *model.CommandResponse {
+	return &model.CommandResponse{
+		ResponseType: model.CommandResponseTypeInChannel,
+		Text:         text,
+		ChannelId:    cid,
+	}
+}
+
+// tailLastLines — вспомогательная функция для лога
+func tailLastLines(path string, n int) ([]string, error) {
+	if n <= 0 {
+		n = 100
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) <= n {
+		return lines, nil
+	}
+	return lines[len(lines)-n:], nil
+}
+
+// ===== main entry point =====
+
+func main() {
+	plugin.ClientMain(&Plugin{})
+}
