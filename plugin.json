@@ -7,6 +7,9 @@
   "server": {
     "executable": "server/dist/plugin-linux-amd64"
   },
+  "webapp": {
+    "bundle_path": "webapp/dist/main.js"
+  },
   "settings_schema": {
     "settings": [
       {

@@ -1,8 +1,8 @@
 FROM node:20-alpine as webapp
 WORKDIR /src/webapp
 COPY webapp/package*.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci
-COPY webapp ./
+RUN --mount=type=cache,target=/root/.npm npm install
+COPY webapp/. ./
 RUN npm run build    # должен положить main.js в webapp/dist
 
 FROM golang:1.24.6 as build

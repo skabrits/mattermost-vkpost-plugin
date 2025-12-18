@@ -1,0 +1,1 @@
+export const PLUGIN_ID = 'com.example.vkpost'; // поставь ровно тот же id, что в plugin.json

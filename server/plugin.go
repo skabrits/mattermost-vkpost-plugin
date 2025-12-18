@@ -1234,10 +1234,54 @@ func mmUserIDFromReq(r *http.Request) string {
     return ""
 }
 
+
+func (p *Plugin) userIDFromHTTP(c *plugin.Context, r *http.Request) string {
+    // 1) пробуем по SessionId из контекста
+    if c != nil && c.SessionId != "" {
+        if s, appErr := p.API.GetSession(c.SessionId); appErr == nil && s != nil && s.UserId != "" {
+            return s.UserId
+        }
+    }
+
+    // 2) иногда session id приходит заголовком
+    sid := r.Header.Get("Mattermost-Session-Id")
+    if sid == "" {
+        sid = r.Header.Get("X-Mattermost-Session-Id")
+    }
+    if sid != "" {
+        if s, appErr := p.API.GetSession(sid); appErr == nil && s != nil && s.UserId != "" {
+            return s.UserId
+        }
+    }
+
+    // 3) fallback: если сервер всё-таки прокинул user-id заголовком
+    uid := r.Header.Get("Mattermost-User-Id")
+    if uid == "" {
+        uid = r.Header.Get("X-Mattermost-User-Id")
+    }
+    if uid != "" {
+        return uid
+    }
+
+    return ""
+}
+
 func (p *Plugin) requireKnownUser(r *http.Request) (string, *User, bool) {
     uid := mmUserIDFromReq(r)
     if uid == "" {
-        return "", nil, false
+		return "", nil, false
+    }
+    u, err := p.ensureKnownUser(uid)
+    if err != nil {
+        return uid, nil, false
+    }
+    return uid, u, true
+}
+
+func (p *Plugin) requireKnownUserHTTP(c *plugin.Context, r *http.Request) (string, *User, bool) {
+    uid := p.userIDFromHTTP(c, r)
+    if uid == "" {
+		return "", nil, false
     }
     u, err := p.ensureKnownUser(uid)
     if err != nil {
@@ -1421,7 +1465,7 @@ func (p *Plugin) ServeHTTP(c *plugin.Context, w http.ResponseWriter, r *http.Req
         return
     }
 
-    uid, _, ok := p.requireKnownUser(r)
+    uid, _, ok := p.requireKnownUserHTTP(c, r)
     if !ok {
         writeJSONResp(w, http.StatusUnauthorized, apiError{Error: "unauthorized: user not allowed"})
         return
