@@ -128,7 +128,9 @@ export default function VkProxyPage({store}: Props) {
         }
         const unsub = store.subscribe(() => {
             const cid = getCurrentChannelId(store);
-            setChannelId(cid);
+            if (cid) {              // <-- ключ
+                setChannelId(cid);
+            }
         });
         return () => {
             if (typeof unsub === 'function') {
