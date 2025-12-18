@@ -1,79 +1,93 @@
 import {PLUGIN_ID} from './constants';
 
 function basePath(): string {
-    // @ts-ignore
-    return (window.basename || '') as string;
+    // Mattermost может жить не в корне домена
+    return (window as any).basename || '';
 }
 
-function mmToken(): string | null {
-    try {
-        return window.localStorage.getItem('MMTOKEN');
-    } catch {
-        return null;
-    }
-}
-
-export function pluginBase(): string {
+function pluginBase(): string {
     return `${basePath()}/plugins/${PLUGIN_ID}`;
 }
 
-export function mmApiBase(): string {
+function mmApiBase(): string {
     return `${basePath()}/api/v4`;
 }
 
-export async function apiGet(path: string): Promise<any> {
-    const res = await fetch(`${pluginBase()}${path}`, {
-        method: 'GET',
-        credentials: 'same-origin',
+function getCookie(name: string): string {
+    const escaped = name.replace(/([.$?*|{}()[\]\\/+^])/g, '\\$1');
+    const m = document.cookie.match(new RegExp(`(?:^|; )${escaped}=([^;]*)`));
+    return m ? decodeURIComponent(m[1]) : '';
+}
+
+function withCSRF(headers: Headers): Headers {
+    const csrf = getCookie('MMCSRF');
+    if (csrf) {
+        headers.set('X-CSRF-Token', csrf);
+    }
+    return headers;
+}
+
+async function fetchJSON(url: string, init: RequestInit): Promise<any> {
+    const headers = new Headers(init.headers || {});
+    headers.set('Accept', 'application/json');
+    withCSRF(headers);
+
+    const res = await fetch(url, {
+        ...init,
+        headers,
+        credentials: 'include', // важно
     });
+
     const json = await res.json().catch(() => ({}));
     if (!res.ok) {
-        throw new Error(json?.error || `HTTP ${res.status}`);
+        throw new Error(json?.error || json?.message || `HTTP ${res.status}`);
     }
     return json;
+}
+
+export async function apiGet(path: string): Promise<any> {
+    return fetchJSON(`${pluginBase()}${path}`, {method: 'GET'});
 }
 
 export async function apiPost(path: string, body: any): Promise<any> {
-    const res = await fetch(`${pluginBase()}${path}`, {
+    return fetchJSON(`${pluginBase()}${path}`, {
         method: 'POST',
-        credentials: 'same-origin',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(body),
     });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok) {
-        throw new Error(json?.error || `HTTP ${res.status}`);
-    }
-    return json;
 }
 
 export async function uploadFilesToMattermost(channelId: string, files: FileList): Promise<string[]> {
-    const token = mmToken();
-    if (!token) {
-        throw new Error('MMTOKEN не найден в localStorage');
+    if (!channelId) {
+        throw new Error('channelId is empty');
+    }
+    if (!files || files.length === 0) {
+        return [];
     }
 
-    const out: string[] = [];
+    const form = new FormData();
     for (let i = 0; i < files.length; i++) {
-        const f = files[i];
-        const form = new FormData();
-        form.append('files', f);
-
-        const res = await fetch(`${mmApiBase()}/files?channel_id=${encodeURIComponent(channelId)}`, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: {Authorization: `Bearer ${token}`},
-            body: form,
-        });
-
-        const json = await res.json().catch(() => ({}));
-        if (!res.ok) {
-            throw new Error(json?.message || json?.error || `MM upload HTTP ${res.status}`);
-        }
-
-        for (const fi of json?.file_infos || []) {
-            if (fi?.id) out.push(fi.id);
-        }
+        form.append('files', files[i]);
     }
-    return out;
+
+    const headers = new Headers();
+    withCSRF(headers);
+
+    const res = await fetch(`${mmApiBase()}/files?channel_id=${encodeURIComponent(channelId)}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers, // НЕ ставь Content-Type, браузер сам выставит boundary
+        body: form,
+    });
+
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+        throw new Error(json?.message || json?.error || `MM upload HTTP ${res.status}`);
+    }
+
+    const ids: string[] = [];
+    for (const fi of json?.file_infos || []) {
+        if (fi?.id) ids.push(fi.id);
+    }
+    return ids;
 }

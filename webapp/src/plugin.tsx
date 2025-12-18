@@ -2,30 +2,34 @@ import React from 'react';
 import VkProxyPage from './vkproxy_page';
 import {PLUGIN_ID} from './constants';
 
+function getCurrentChannelId(store: any): string {
+    return store?.getState?.()?.entities?.channels?.currentChannelId || '';
+}
+
 export default class Plugin {
-    public initialize(registry: any) {
-        // ВАЖНО: registerRoute НЕ существует
+    public initialize(registry: any, store: any) {
         if (registry.registerCustomRoute) {
-            registry.registerCustomRoute('/vkproxy', VkProxyPage);
+            registry.registerCustomRoute('/vkproxy', (props: any) => <VkProxyPage {...props} store={store} />);
         } else if (registry.registerNeedsTeamRoute) {
-            // fallback для окружений где custom route может быть отключён
-            registry.registerNeedsTeamRoute('/vkproxy', VkProxyPage);
-        } else {
-            // чтобы не падать молча
-            // eslint-disable-next-line no-console
-            console.error(`[${PLUGIN_ID}] registry has no registerCustomRoute/registerNeedsTeamRoute`);
+            registry.registerNeedsTeamRoute('/vkproxy', (props: any) => <VkProxyPage {...props} store={store} />);
         }
 
-        // (опционально) пункт меню для перехода на страницу
+        const go = () => {
+            const base = (window as any).basename || '';
+            const cid = getCurrentChannelId(store);
+            const q = cid ? `?channel_id=${encodeURIComponent(cid)}` : '';
+            window.location.href = `${base}/plug/${PLUGIN_ID}/vkproxy${q}`;
+        };
+
         if (registry.registerMainMenuAction) {
-            registry.registerMainMenuAction(
+            registry.registerMainMenuAction('VK Proxy', go, undefined);
+        }
+
+        if (registry.registerChannelHeaderButtonAction) {
+            registry.registerChannelHeaderButtonAction(
+                React.createElement('span', {style: {fontWeight: 700}}, 'VK'),
+                go,
                 'VK Proxy',
-                () => {
-                    const base = (window as any).basename || '';
-                    // registerCustomRoute даёт путь /plug/:pluginId/...
-                    window.location.href = `${base}/plug/${PLUGIN_ID}/vkproxy`;
-                },
-                undefined,
             );
         }
     }

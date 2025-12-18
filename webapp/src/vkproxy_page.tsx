@@ -8,6 +8,22 @@ type Props = {
 type Group = {alias: string; group_id: string};
 type WallPost = {id: number; text: string};
 
+function getChannelIdFromURL(): string {
+    // normal URL: /plug/.../vkproxy?channel_id=...
+    const s = new URLSearchParams(window.location.search);
+    const v1 = s.get('channel_id');
+    if (v1) return v1;
+
+    // hash URL: #/plug/.../vkproxy?channel_id=...
+    const idx = window.location.hash.indexOf('?');
+    if (idx !== -1) {
+        const hs = new URLSearchParams(window.location.hash.slice(idx + 1));
+        const v2 = hs.get('channel_id');
+        if (v2) return v2;
+    }
+    return '';
+}
+
 function getCurrentChannelId(store: any): string {
     return store?.getState?.()?.entities?.channels?.currentChannelId || '';
 }
@@ -82,7 +98,10 @@ export default function VkProxyPage({store}: Props) {
         row: {display: 'flex', gap: 8, alignItems: 'center'},
     };
 
-    const [channelId, setChannelId] = useState<string>(() => getCurrentChannelId(store));
+    const [channelId, setChannelId] = useState<string>(() => {
+        const fromStore = getCurrentChannelId(store);
+        return fromStore || getChannelIdFromURL();
+    });
 
     const [groups, setGroups] = useState<Group[]>([]);
     const [groupAlias, setGroupAlias] = useState('');
@@ -147,11 +166,12 @@ export default function VkProxyPage({store}: Props) {
         setStatus('');
         try {
             let fileIds: string[] = [];
+            const cid = channelId || getChannelIdFromURL();
             if (files && files.length > 0) {
-                if (!channelId) {
+                if (!cid) {
                     throw new Error('currentChannelId пустой: открой страницу из канала Mattermost');
                 }
-                fileIds = await uploadFilesToMattermost(channelId, files);
+                fileIds = await uploadFilesToMattermost(cid, files);
             }
 
             const resp = await apiPost('/api/v1/wall/post', {

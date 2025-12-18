@@ -1236,34 +1236,34 @@ func mmUserIDFromReq(r *http.Request) string {
 
 
 func (p *Plugin) userIDFromHTTP(c *plugin.Context, r *http.Request) string {
-    // 1) пробуем по SessionId из контекста
-    if c != nil && c.SessionId != "" {
-        if s, appErr := p.API.GetSession(c.SessionId); appErr == nil && s != nil && s.UserId != "" {
-            return s.UserId
-        }
-    }
+    // 1) Самый правильный путь для ServeHTTP: Mattermost прокидывает это в заголовке
+	uid := r.Header.Get("Mattermost-User-Id")
+	if uid == "" {
+		uid = r.Header.Get("X-Mattermost-User-Id")
+	}
+	if uid != "" {
+		return uid
+	}
 
-    // 2) иногда session id приходит заголовком
-    sid := r.Header.Get("Mattermost-Session-Id")
-    if sid == "" {
-        sid = r.Header.Get("X-Mattermost-Session-Id")
-    }
-    if sid != "" {
-        if s, appErr := p.API.GetSession(sid); appErr == nil && s != nil && s.UserId != "" {
-            return s.UserId
-        }
-    }
+	// 2) Иногда есть SessionId в контексте
+	if c != nil && c.SessionId != "" {
+		if s, appErr := p.API.GetSession(c.SessionId); appErr == nil && s != nil && s.UserId != "" {
+			return s.UserId
+		}
+	}
 
-    // 3) fallback: если сервер всё-таки прокинул user-id заголовком
-    uid := r.Header.Get("Mattermost-User-Id")
-    if uid == "" {
-        uid = r.Header.Get("X-Mattermost-User-Id")
-    }
-    if uid != "" {
-        return uid
-    }
+	// 3) Иногда сервер прокидывает SessionId заголовком
+	sid := r.Header.Get("Mattermost-Session-Id")
+	if sid == "" {
+		sid = r.Header.Get("X-Mattermost-Session-Id")
+	}
+	if sid != "" {
+		if s, appErr := p.API.GetSession(sid); appErr == nil && s != nil && s.UserId != "" {
+			return s.UserId
+		}
+	}
 
-    return ""
+	return ""
 }
 
 func (p *Plugin) requireKnownUser(r *http.Request) (string, *User, bool) {
