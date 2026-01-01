@@ -1,4 +1,4 @@
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 
 import {apiGet, apiPost, uploadFilesToMattermost} from './api';
 
@@ -109,6 +109,8 @@ export default function VkProxyPage() {
     const [text, setText] = useState('');
     const [linksRaw, setLinksRaw] = useState('');
     const [newFiles, setNewFiles] = useState<FileList | null>(null);
+    const fileInputRef = useRef<HTMLInputElement | null>(null);
+
     const [keepMap, setKeepMap] = useState<Record<string, boolean>>({});
 
     const [busy, setBusy] = useState(false);
@@ -187,6 +189,9 @@ export default function VkProxyPage() {
         setText('');
         setLinksRaw('');
         setNewFiles(null);
+        if (fileInputRef.current) {
+            fileInputRef.current.value = '';
+        }
         setKeepMap({});
         setStatus('');
         setError('');
@@ -281,8 +286,28 @@ export default function VkProxyPage() {
         }
     };
 
+    const theme = useMemo(() => {
+        return {
+            text: 'var(--center-channel-color, #1f1f1f)',
+            bg: 'var(--center-channel-bg, transparent)',
+            controlBg: 'rgba(var(--center-channel-color-rgb, 0,0,0), 0.06)',
+            border: '1px solid rgba(var(--center-channel-color-rgb, 0,0,0), 0.18)',
+            muted: 'rgba(var(--center-channel-color-rgb, 0,0,0), 0.75)',
+        };
+    }, []);
+
+    const controlStyle: React.CSSProperties = {
+        width: '100%',
+        padding: '8px 10px',
+        borderRadius: 4,
+        border: theme.border,
+        background: theme.controlBg,
+        color: theme.text,
+    };
+
+
     return (
-        <div style={{padding: 16, display: 'flex', gap: 16, alignItems: 'flex-start'}}>
+        <div style={{padding: 16, display: 'flex', gap: 16, alignItems: 'flex-start', color: theme.text, background: theme.bg}}>
             <div style={{width: 360}}>
                 <div style={{display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12}}>
                     <strong>VK Groups</strong>
@@ -295,7 +320,7 @@ export default function VkProxyPage() {
                     value={groupAlias}
                     onChange={(e) => setGroupAlias(e.target.value)}
                     disabled={busy || groups.length === 0}
-                    style={{width: '100%', marginBottom: 16}}
+                    style={{...controlStyle, marginBottom: 16}}
                 >
                     {groups.map((g) => (
                         <option key={g.alias} value={g.alias}>
@@ -415,41 +440,60 @@ export default function VkProxyPage() {
                 )}
 
                 <div style={{marginBottom: 10}}>
-                    <div style={{fontSize: 12, opacity: 0.7, marginBottom: 6}}>Text</div>
+                    <div style={{fontSize: 12, color: theme.muted, marginBottom: 6}}>Text</div>
                     <textarea
                         value={text}
                         onChange={(e) => setText(e.target.value)}
                         disabled={busy}
                         rows={8}
-                        style={{width: '100%', resize: 'vertical'}}
+                        style={{...controlStyle, resize: 'vertical'}}
                     />
                 </div>
 
                 <div style={{marginBottom: 10}}>
-                    <div style={{fontSize: 12, opacity: 0.7, marginBottom: 6}}>Links (one per line, optional)</div>
+                    <div style={{fontSize: 12, color: theme.muted, marginBottom: 6}}>Links (one per line, optional)</div>
                     <textarea
                         value={linksRaw}
                         onChange={(e) => setLinksRaw(e.target.value)}
                         disabled={busy}
                         rows={3}
-                        style={{width: '100%', resize: 'vertical'}}
+                        style={{...controlStyle, resize: 'vertical'}}
                         placeholder='https://example.com\nhttps://...'
                     />
                 </div>
 
                 <div style={{marginBottom: 10}}>
-                    <div style={{fontSize: 12, opacity: 0.7, marginBottom: 6}}>Add files (images / videos / docs)</div>
+                    <div style={{fontSize: 12, color: theme.muted, marginBottom: 6}}>Add files (images / videos / docs)</div>
                     <input
+                        ref={fileInputRef}
                         type='file'
                         multiple
                         onChange={(e) => onPickFiles(e.target.files)}
                         disabled={busy}
-                        style={{display: 'block', marginBottom: 8}}
+                        style={{display: 'none'}}
                     />
+                    <div style={{display: 'flex', gap: 10, alignItems: 'center', marginBottom: 8}}>
+                        <button type='button' onClick={() => fileInputRef.current?.click()} disabled={busy}>
+                            Choose files
+                        </button>
+                        <div style={{fontSize: 12, color: theme.muted}}>
+                            {newFiles && newFiles.length > 0
+                                ? `${newFiles.length} file(s) selected`
+                                : 'No files selected'}
+                        </div>
+                    </div>
                     {newFiles && newFiles.length > 0 && (
                         <div style={{fontSize: 12, opacity: 0.8}}>
                             Selected: {Array.from(newFiles).map((f) => f.name).join(', ')}{' '}
-                            <button onClick={() => setNewFiles(null)} disabled={busy}>
+                            <button
+                                onClick={() => {
+                                    setNewFiles(null);
+                                    if (fileInputRef.current) {
+                                        fileInputRef.current.value = '';
+                                    }
+                                }}
+                                disabled={busy}
+                            >
                                 Clear
                             </button>
                         </div>
