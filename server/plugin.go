@@ -1029,6 +1029,7 @@ func (p *Plugin) getGroupWallPostFull(groupID int, token string, postID int) (*a
 	out := &apiWallPostFull{
 		ID:   vp.ID,
 		Text: vp.Text,
+		Attachments: make([]apiWallAttachment, 0),
 	}
 	for _, a := range vp.Attachments {
 		if aa, ok := vkAttachmentToAPI(a); ok {

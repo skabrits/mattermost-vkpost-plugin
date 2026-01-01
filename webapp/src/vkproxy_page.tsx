@@ -1,6 +1,7 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 
 import {apiGet, apiPost, uploadFilesToMattermost} from './api';
+import './vkproxy_pages.css';
 
 type ApiGroup = {
     alias: string;
@@ -129,7 +130,6 @@ export default function VkProxyPage() {
     const [linksRaw, setLinksRaw] = useState('');
     const [newFiles, setNewFiles] = useState<FileList | null>(null);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
-
     const [keepMap, setKeepMap] = useState<Record<string, boolean>>({});
 
     const [busy, setBusy] = useState(false);
@@ -142,9 +142,10 @@ export default function VkProxyPage() {
         if (!selectedPost) {
             return [];
         }
-        return selectedPost.attachments
-            .filter((a) => keepMap[a.attachment] !== false)
-            .map((a) => a.attachment);
+        const att = Array.isArray((selectedPost as any).attachments) ? (selectedPost as any).attachments : [];
+        return att
+            .filter((a: any) => keepMap[a.attachment] !== false)
+            .map((a: any) => a.attachment);
     }, [selectedPost, keepMap]);
 
     const refreshGroups = async () => {
@@ -305,41 +306,21 @@ export default function VkProxyPage() {
         }
     };
 
-    const theme = useMemo(() => {
-        return {
-            text: 'var(--center-channel-color, #1f1f1f)',
-            bg: 'var(--center-channel-bg, transparent)',
-            controlBg: 'rgba(var(--center-channel-color-rgb, 0,0,0), 0.06)',
-            border: '1px solid rgba(var(--center-channel-color-rgb, 0,0,0), 0.18)',
-            muted: 'rgba(var(--center-channel-color-rgb, 0,0,0), 0.75)',
-        };
-    }, []);
-
-    const controlStyle: React.CSSProperties = {
-        width: '100%',
-        padding: '8px 10px',
-        borderRadius: 4,
-        border: theme.border,
-        background: theme.controlBg,
-        color: theme.text,
-    };
-
-
     return (
-        <div style={{padding: 16, display: 'flex', gap: 16, alignItems: 'flex-start', color: theme.text, background: theme.bg}}>
-            <div style={{width: 360}}>
-                <div style={{display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12}}>
+        <div className='vkproxyPage'>
+            <div className='vkproxyLeft vkproxyCard'>
+                <div className='vkproxyHeader'>
                     <strong>VK Groups</strong>
-                    <button onClick={refreshGroups} disabled={busy}>
+                    <button className='vkproxyIconButton' onClick={refreshGroups} disabled={busy} title='Refresh groups'>
                         ↻
                     </button>
                 </div>
 
                 <select
+                    className='vkproxyControl'
                     value={groupAlias}
                     onChange={(e) => setGroupAlias(e.target.value)}
                     disabled={busy || groups.length === 0}
-                    style={{...controlStyle, marginBottom: 16}}
                 >
                     {groups.map((g) => (
                         <option key={g.alias} value={g.alias}>
@@ -348,33 +329,44 @@ export default function VkProxyPage() {
                     ))}
                 </select>
 
-                <div style={{display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8}}>
+                <div className='vkproxyHeader vkproxyHeader--sub'>
                     <strong>Recent posts</strong>
-                    <button onClick={() => refreshPosts(groupAlias)} disabled={busy || !groupAlias || (isEdit && !selectedPost)}>
-                        ↻
-                    </button>
-                    <button onClick={resetToNewPost} disabled={busy || !groupAlias || (isEdit && !selectedPost)}>
-                        + New
-                    </button>
+                    <div className='vkproxyHeaderActions'>
+                        <button
+                            className='vkproxyIconButton'
+                            onClick={() => refreshPosts(groupAlias)}
+                            disabled={busy || !groupAlias || (isEdit && !selectedPost)}
+                            title='Refresh posts'
+                        >
+                            ↻
+                        </button>
+                        <button
+                            className='vkproxyButton vkproxyButton--ghost'
+                            onClick={resetToNewPost}
+                            disabled={busy || !groupAlias || (isEdit && !selectedPost)}
+                            title='Create new post'
+                        >
+                            + New
+                        </button>
+                    </div>
                 </div>
 
                 {loadingPosts ? (
-                    <div>Loading…</div>
+                    <div className='vkproxyMuted'>Loading…</div>
                 ) : (
-                    <div style={{border: '1px solid rgba(0,0,0,0.15)', borderRadius: 6}}>
+                    <div className='vkproxyPostsList'>
                         {posts.map((p) => (
                             <div
                                 key={p.id}
-                                style={{
-                                    padding: 10,
-                                    borderTop: '1px solid rgba(0,0,0,0.08)',
-                                    background: selectedPostId === p.id ? 'rgba(0,0,0,0.04)' : 'transparent',
-                                }}
+                                className={`vkproxyPostItem${selectedPostId === p.id ? ' vkproxyPostItem--active' : ''}`}
                             >
-                                <div style={{fontSize: 12, opacity: 0.7, marginBottom: 6}}>#{p.id}</div>
-                                <div style={{whiteSpace: 'pre-wrap'}}>{clip(p.text || '', 180) || <i>(empty)</i>}</div>
-                                <div style={{marginTop: 8, display: 'flex', gap: 8}}>
+                                <div className='vkproxyMeta'>#{p.id}</div>
+                                <div className='vkproxyPostText'>
+                                    {clip(p.text || '', 180) || <i>(empty)</i>}
+                                </div>
+                                <div className='vkproxyRow'>
                                     <button
+                                        className='vkproxyButton vkproxyButton--ghost'
                                         onClick={() => setSelectedPostId(p.id)}
                                         disabled={busy || !groupAlias || (isEdit && !selectedPost)}
                                         title='Load full post + attachments for editing'
@@ -384,127 +376,122 @@ export default function VkProxyPage() {
                                 </div>
                             </div>
                         ))}
-                        {posts.length === 0 && <div style={{padding: 10, opacity: 0.7}}>No posts</div>}
+                        {posts.length === 0 && <div className='vkproxyEmpty'>No posts</div>}
                     </div>
                 )}
             </div>
 
-            <div style={{flex: 1, minWidth: 520}}>
-                <div style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12}}>
+            <div className='vkproxyRight vkproxyCard'>
+                <div className='vkproxyHeader'>
                     <strong>{isEdit ? `Edit post #${selectedPostId}` : 'New post'}</strong>
                     {isEdit && (
-                        <div style={{display: 'flex', gap: 8}}>
-                            <button onClick={() => loadPostForEdit(groupAlias, selectedPostId!)} disabled={busy || loadingPost}>
+                        <div className='vkproxyHeaderActions'>
+                            <button
+                                className='vkproxyButton vkproxyButton--ghost'
+                                onClick={() => loadPostForEdit(groupAlias, selectedPostId!)}
+                                disabled={busy || loadingPost}
+                            >
                                 Reload
                             </button>
-                            <button onClick={resetToNewPost} disabled={busy}>
+                            <button className='vkproxyButton vkproxyButton--ghost' onClick={resetToNewPost} disabled={busy}>
                                 Exit edit
                             </button>
                         </div>
                     )}
                 </div>
 
-                {loadingPost && isEdit && <div style={{marginBottom: 12}}>Loading post…</div>}
+                {loadingPost && isEdit && <div className='vkproxyMuted'>Loading post…</div>}
 
                 {isEdit && selectedPost && (
-                    <div style={{marginBottom: 12, padding: 12, border: '1px solid rgba(0,0,0,0.15)', borderRadius: 6}}>
-                        <div style={{fontSize: 12, opacity: 0.7, marginBottom: 8}}>Current attachments (uncheck to remove)</div>
+                    <div className='vkproxyPanel'>
+                        <div className='vkproxyLabel'>Current attachments (uncheck to remove)</div>
                         {(selectedPost.attachments || []).length === 0 ? (
-                            <div style={{opacity: 0.7}}>(no attachments)</div>
+                            <div className='vkproxyMuted'>(no attachments)</div>
                         ) : (
-                            <div style={{display: 'flex', flexDirection: 'column', gap: 10}}>
+                            <div className='vkproxyAttachmentList'>
                                 {selectedPost.attachments.map((a) => (
-                                    <div
-                                        key={a.attachment}
-                                        style={{
-                                            display: 'flex',
-                                            gap: 10,
-                                            alignItems: 'center',
-                                            padding: 8,
-                                            border: '1px solid rgba(0,0,0,0.1)',
-                                            borderRadius: 6,
-                                        }}
-                                    >
+                                    <label key={a.attachment} className='vkproxyAttachmentItem'>
                                         <input
+                                            className='vkproxyCheckbox'
                                             type='checkbox'
                                             checked={keepMap[a.attachment] !== false}
                                             onChange={() => toggleKeep(a.attachment)}
                                             disabled={busy}
                                         />
-                                        <div style={{width: 96, height: 64, display: 'flex', alignItems: 'center'}}>
+                                        <div className='vkproxyThumb'>
                                             {a.thumb_url ? (
-                                                <img
-                                                    src={a.thumb_url}
-                                                    alt={a.kind}
-                                                    style={{maxWidth: '100%', maxHeight: '100%', borderRadius: 4}}
-                                                />
+                                                <img className='vkproxyThumbImg' src={a.thumb_url} alt={a.kind} />
                                             ) : (
-                                                <div style={{fontSize: 12, opacity: 0.6}}>{a.kind}</div>
+                                                <div className='vkproxyMeta'>{a.kind}</div>
                                             )}
                                         </div>
-                                        <div style={{flex: 1, minWidth: 0}}>
-                                            <div style={{fontSize: 12, opacity: 0.7}}>{a.kind}</div>
-                                            <div style={{whiteSpace: 'pre-wrap'}}>
+                                        <div className='vkproxyAttachmentText'>
+                                            <div className='vkproxyMeta'>{a.kind}</div>
+                                            <div className='vkproxyWrap'>
                                                 {a.title ? a.title : a.url ? a.url : a.attachment}
                                             </div>
-                                            {a.size ? (
-                                                <div style={{fontSize: 12, opacity: 0.6}}>{prettySize(a.size)}</div>
-                                            ) : null}
+                                            {a.size ? <div className='vkproxyMeta'>{prettySize(a.size)}</div> : null}
                                         </div>
-                                    </div>
+                                    </label>
                                 ))}
                             </div>
                         )}
                     </div>
                 )}
 
-                <div style={{marginBottom: 10}}>
-                    <div style={{fontSize: 12, color: theme.muted, marginBottom: 6}}>Text</div>
+                <div className='vkproxyField'>
+                    <div className='vkproxyLabel'>Text</div>
                     <textarea
+                        className='vkproxyControl vkproxyTextarea'
                         value={text}
                         onChange={(e) => setText(e.target.value)}
                         disabled={busy}
                         rows={8}
-                        style={{...controlStyle, resize: 'vertical'}}
                     />
                 </div>
 
-                <div style={{marginBottom: 10}}>
-                    <div style={{fontSize: 12, color: theme.muted, marginBottom: 6}}>Links (one per line, optional)</div>
+                <div className='vkproxyField'>
+                    <div className='vkproxyLabel'>Links (one per line, optional)</div>
                     <textarea
+                        className='vkproxyControl vkproxyTextarea'
                         value={linksRaw}
                         onChange={(e) => setLinksRaw(e.target.value)}
                         disabled={busy}
                         rows={3}
-                        style={{...controlStyle, resize: 'vertical'}}
                         placeholder='https://example.com\nhttps://...'
                     />
                 </div>
 
-                <div style={{marginBottom: 10}}>
-                    <div style={{fontSize: 12, color: theme.muted, marginBottom: 6}}>Add files (images / videos / docs)</div>
+                <div className='vkproxyField'>
+                    <div className='vkproxyLabel'>Add files (images / videos / docs)</div>
+
                     <input
                         ref={fileInputRef}
+                        className='vkproxyFileInput'
                         type='file'
                         multiple
                         onChange={(e) => onPickFiles(e.target.files)}
                         disabled={busy}
-                        style={{display: 'none'}}
                     />
-                    <div style={{display: 'flex', gap: 10, alignItems: 'center', marginBottom: 8}}>
-                        <button type='button' onClick={() => fileInputRef.current?.click()} disabled={busy}>
+
+                    <div className='vkproxyFileRow'>
+                        <button
+                            type='button'
+                            className='vkproxyButton vkproxyButton--ghost'
+                            onClick={() => fileInputRef.current?.click()}
+                            disabled={busy}
+                        >
                             Choose files
                         </button>
-                        <div style={{fontSize: 12, color: theme.muted}}>
-                            {newFiles && newFiles.length > 0
-                                ? `${newFiles.length} file(s) selected`
-                                : 'No files selected'}
+
+                        <div className='vkproxyStatus'>
+                            {newFiles && newFiles.length > 0 ? `${newFiles.length} file(s) selected` : 'No files selected'}
                         </div>
-                    </div>
-                    {newFiles && newFiles.length > 0 && (
-                        <div style={{fontSize: 12, opacity: 0.8}}>
-                            Selected: {Array.from(newFiles).map((f) => f.name).join(', ')}{' '}
+
+                        {newFiles && newFiles.length > 0 && (
                             <button
+                                type='button'
+                                className='vkproxyLinkButton'
                                 onClick={() => {
                                     setNewFiles(null);
                                     if (fileInputRef.current) {
@@ -515,22 +502,24 @@ export default function VkProxyPage() {
                             >
                                 Clear
                             </button>
+                        )}
+                    </div>
+
+                    {newFiles && newFiles.length > 0 && (
+                        <div className='vkproxySmall'>
+                            Selected: {Array.from(newFiles).map((f) => f.name).join(', ')}
                         </div>
                     )}
                 </div>
 
-                <div style={{display: 'flex', gap: 10, alignItems: 'center'}}>
-                    <button onClick={submit} disabled={busy || !groupAlias || (isEdit && !selectedPost)}>
+                <div className='vkproxyActions'>
+                    <button className='vkproxyButton' onClick={submit} disabled={busy || !groupAlias || (isEdit && !selectedPost)}>
                         {busy ? 'Working…' : isEdit ? 'Save changes' : 'Post'}
                     </button>
-                    {status && <div style={{fontSize: 12, opacity: 0.8}}>{status}</div>}
+                    {status && <div className='vkproxyStatus'>{status}</div>}
                 </div>
 
-                {error && (
-                    <div style={{marginTop: 12, color: 'crimson', whiteSpace: 'pre-wrap'}}>
-                        {error}
-                    </div>
-                )}
+                {error && <div className='vkproxyError'>{error}</div>}
             </div>
         </div>
     );
