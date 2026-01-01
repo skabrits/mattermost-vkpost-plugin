@@ -1,374 +1,474 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
+
 import {apiGet, apiPost, uploadFilesToMattermost} from './api';
 
-type Props = {
-    store: any;
+type ApiGroup = {
+    alias: string;
+    group_id: string;
 };
 
-type Group = {alias: string; group_id: string};
-type WallPost = {id: number; text: string};
+type WallPostItem = {
+    id: number;
+    text: string;
+};
 
-function getChannelIdFromURL(): string {
-    // normal URL: /plug/.../vkproxy?channel_id=...
-    const s = new URLSearchParams(window.location.search);
-    const v1 = s.get('channel_id');
-    if (v1) return v1;
+type ApiWallAttachment = {
+    kind: string;
+    attachment: string; // VK attachment string (photo.. / video.. / doc.. / url)
+    title?: string;
+    thumb_url?: string;
+    url?: string;
+    size?: number;
+};
 
-    // hash URL: #/plug/.../vkproxy?channel_id=...
-    const idx = window.location.hash.indexOf('?');
-    if (idx !== -1) {
-        const hs = new URLSearchParams(window.location.hash.slice(idx + 1));
-        const v2 = hs.get('channel_id');
-        if (v2) return v2;
+type WallPostFull = {
+    id: number;
+    text: string;
+    attachments: ApiWallAttachment[];
+};
+
+type ApiError = {
+    error?: string;
+};
+
+const clip = (s: string, n = 140) => {
+    const t = (s || '').replace(/\s+/g, ' ').trim();
+    return t.length <= n ? t : `${t.slice(0, n)}…`;
+};
+
+const getErrorMessage = (e: any) => {
+    if (!e) {
+        return 'Unknown error';
     }
-    return '';
-}
+    if (typeof e === 'string') {
+        return e;
+    }
+    const maybe = (e as ApiError).error;
+    if (maybe) {
+        return maybe;
+    }
+    if (e.message) {
+        return e.message;
+    }
+    try {
+        return JSON.stringify(e);
+    } catch {
+        return String(e);
+    }
+};
 
-function getCurrentChannelId(store: any): string {
-    return store?.getState?.()?.entities?.channels?.currentChannelId || '';
-}
+const getCurrentChannelId = (): string => {
+    const w = window as any;
+    const store = w?.mmReduxStore;
+    try {
+        const state = store?.getState?.();
+        return state?.entities?.channels?.currentChannelId || '';
+    } catch {
+        return '';
+    }
+};
 
-export default function VkProxyPage({store}: Props) {
-    const fileInputRef = useRef<HTMLInputElement | null>(null);
+const normalizeLinks = (raw: string): string[] => {
+    return (raw || '')
+        .split(/\r?\n/)
+        .map((x) => x.trim())
+        .filter((x) => x.length > 0);
+};
 
-    const styles: {[k: string]: React.CSSProperties} = {
-        page: {
-            padding: 16,
-            minHeight: '100vh',
-            background: 'var(--center-channel-bg)',
-            color: 'var(--center-channel-color)',
-        },
-        h2: {margin: '0 0 12px 0', color: 'var(--center-channel-color)'},
-        h3: {margin: '12px 0 8px 0', color: 'var(--center-channel-color)'},
-        hr: {
-            border: 'none',
-            borderTop: '1px solid rgba(var(--center-channel-color-rgb), 0.16)',
-            margin: '14px 0',
-        },
-        label: {display: 'block', marginBottom: 6, color: 'var(--center-channel-color)'},
-        input: {
-            width: '100%',
-            padding: '8px 10px',
-            borderRadius: 6,
-            border: '1px solid rgba(var(--center-channel-color-rgb), 0.20)',
-            background: 'var(--center-channel-bg)',
-            color: 'var(--center-channel-color)',
-        },
-        select: {
-            padding: '8px 10px',
-            borderRadius: 6,
-            border: '1px solid rgba(var(--center-channel-color-rgb), 0.20)',
-            background: 'var(--center-channel-bg)',
-            color: 'var(--center-channel-color)',
-        },
-        textarea: {
-            width: '100%',
-            padding: '10px',
-            borderRadius: 6,
-            border: '1px solid rgba(var(--center-channel-color-rgb), 0.20)',
-            background: 'var(--center-channel-bg)',
-            color: 'var(--center-channel-color)',
-            resize: 'vertical',
-        },
-        btn: {
-            padding: '8px 12px',
-            borderRadius: 6,
-            border: '1px solid rgba(var(--center-channel-color-rgb), 0.18)',
-            background: 'transparent',
-            color: 'var(--center-channel-color)',
-            cursor: 'pointer',
-        },
-        btnPrimary: {
-            padding: '8px 12px',
-            borderRadius: 6,
-            border: '1px solid rgba(var(--button-bg-rgb), 1)',
-            background: 'var(--button-bg)',
-            color: 'var(--button-color)',
-            cursor: 'pointer',
-        },
-        muted: {fontSize: 12, color: 'rgba(var(--center-channel-color-rgb), 0.72)'},
-        status: {
-            marginTop: 12,
-            padding: 10,
-            borderRadius: 6,
-            border: '1px solid rgba(var(--center-channel-color-rgb), 0.18)',
-            background: 'rgba(var(--center-channel-color-rgb), 0.06)',
-            color: 'var(--center-channel-color)',
-        },
-        row: {display: 'flex', gap: 8, alignItems: 'center'},
-    };
+const prettySize = (bytes?: number) => {
+    const b = bytes || 0;
+    if (b <= 0) {
+        return '';
+    }
+    const kb = 1024;
+    const mb = 1024 * 1024;
+    const gb = 1024 * 1024 * 1024;
+    if (b >= gb) {
+        return `${(b / gb).toFixed(2)} GB`;
+    }
+    if (b >= mb) {
+        return `${(b / mb).toFixed(1)} MB`;
+    }
+    if (b >= kb) {
+        return `${(b / kb).toFixed(0)} KB`;
+    }
+    return `${b} B`;
+};
 
-    const [channelId, setChannelId] = useState<string>(() => {
-        const fromStore = getCurrentChannelId(store);
-        return fromStore || getChannelIdFromURL();
-    });
+export default function VkProxyPage() {
+    const [groups, setGroups] = useState<ApiGroup[]>([]);
+    const [groupAlias, setGroupAlias] = useState<string>('');
 
-    const [groups, setGroups] = useState<Group[]>([]);
-    const [groupAlias, setGroupAlias] = useState('');
+    const [posts, setPosts] = useState<WallPostItem[]>([]);
+    const [loadingPosts, setLoadingPosts] = useState(false);
 
-    const [token, setToken] = useState('');
-    const [tokenStatus, setTokenStatus] = useState<string>('');
+    const [selectedPostId, setSelectedPostId] = useState<number | null>(null);
+    const [selectedPost, setSelectedPost] = useState<WallPostFull | null>(null);
+    const [loadingPost, setLoadingPost] = useState(false);
 
     const [text, setText] = useState('');
-    const [files, setFiles] = useState<FileList | null>(null);
+    const [linksRaw, setLinksRaw] = useState('');
+    const [newFiles, setNewFiles] = useState<FileList | null>(null);
+    const [keepMap, setKeepMap] = useState<Record<string, boolean>>({});
 
     const [busy, setBusy] = useState(false);
     const [status, setStatus] = useState<string>('');
+    const [error, setError] = useState<string>('');
 
-    const [posts, setPosts] = useState<WallPost[]>([]);
-    const [listCount, setListCount] = useState(10);
+    const isEdit = selectedPostId !== null;
 
-    const [editPostId, setEditPostId] = useState<number>(0);
-    const [editText, setEditText] = useState('');
+    const keptAttachments = useMemo(() => {
+        if (!selectedPost) {
+            return [];
+        }
+        return selectedPost.attachments
+            .filter((a) => keepMap[a.attachment] !== false)
+            .map((a) => a.attachment);
+    }, [selectedPost, keepMap]);
 
-    useEffect(() => {
-        // подписка на смену currentChannelId
-        if (!store?.subscribe) {
+    const refreshGroups = async () => {
+        setError('');
+        try {
+            const res = await apiGet('/api/v1/groups');
+            const arr = (res || []) as ApiGroup[];
+            setGroups(arr);
+            if (!groupAlias && arr.length > 0) {
+                setGroupAlias(arr[0].alias);
+            }
+        } catch (e) {
+            setError(getErrorMessage(e));
+        }
+    };
+
+    const refreshPosts = async (alias: string) => {
+        if (!alias) {
             return;
         }
-        const unsub = store.subscribe(() => {
-            const cid = getCurrentChannelId(store);
-            if (cid) {              // <-- ключ
-                setChannelId(cid);
-            }
-        });
-        return () => {
-            if (typeof unsub === 'function') {
-                unsub();
-            }
-        };
-    }, [store]);
+        setError('');
+        setLoadingPosts(true);
+        try {
+            const res = await apiGet(`/api/v1/wall/list?group_alias=${encodeURIComponent(alias)}&count=30`);
+            setPosts((res || []) as WallPostItem[]);
+        } catch (e) {
+            setError(getErrorMessage(e));
+        } finally {
+            setLoadingPosts(false);
+        }
+    };
+
+    const loadPostForEdit = async (alias: string, pid: number) => {
+        setError('');
+        setLoadingPost(true);
+        try {
+            const res = await apiGet(
+                `/api/v1/wall/get?group_alias=${encodeURIComponent(alias)}&post_id=${encodeURIComponent(String(pid))}`,
+            );
+            const p = res as WallPostFull;
+            setSelectedPost(p);
+            setText(p?.text || '');
+            setLinksRaw('');
+            setNewFiles(null);
+            const km: Record<string, boolean> = {};
+            (p?.attachments || []).forEach((a) => {
+                km[a.attachment] = true;
+            });
+            setKeepMap(km);
+        } catch (e) {
+            setError(getErrorMessage(e));
+            setSelectedPost(null);
+        } finally {
+            setLoadingPost(false);
+        }
+    };
+
+    const resetToNewPost = () => {
+        setSelectedPostId(null);
+        setSelectedPost(null);
+        setText('');
+        setLinksRaw('');
+        setNewFiles(null);
+        setKeepMap({});
+        setStatus('');
+        setError('');
+    };
 
     useEffect(() => {
-        (async () => {
-            try {
-                const g = await apiGet('/api/v1/groups');
-                setGroups(g);
-                if (g.length > 0) {
-                    setGroupAlias(g[0].alias);
-                }
-            } catch (e: any) {
-                setStatus(`Ошибка загрузки групп: ${e.message}`);
-            }
-        })();
+        refreshGroups();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    async function saveToken() {
-        setTokenStatus('');
-        try {
-            await apiPost('/api/v1/me/vk_token', {access_token: token});
-            setTokenStatus('OK: токен сохранён');
-        } catch (e: any) {
-            setTokenStatus(`Ошибка: ${e.message}`);
-        }
-    }
+    useEffect(() => {
+        // when group changes
+        resetToNewPost();
+        refreshPosts(groupAlias);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [groupAlias]);
 
-    async function createPost() {
+    useEffect(() => {
+        if (selectedPostId !== null && groupAlias) {
+            loadPostForEdit(groupAlias, selectedPostId);
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [selectedPostId]);
+
+    const onPickFiles = (files: FileList | null) => {
+        setNewFiles(files);
+    };
+
+    const toggleKeep = (attachment: string) => {
+        setKeepMap((prev) => ({...prev, [attachment]: !(prev[attachment] !== false)}));
+    };
+
+    const submit = async () => {
+        if (!groupAlias) {
+            setError('Select group');
+            return;
+        }
+        if (isEdit && !selectedPost) {
+            setError('Post is not loaded yet');
+            return;
+        }
         setBusy(true);
+        setError('');
         setStatus('');
+
         try {
+            const links = normalizeLinks(linksRaw);
             let fileIds: string[] = [];
-            const cid = channelId || getChannelIdFromURL();
-            if (files && files.length > 0) {
-                if (!cid) {
-                    throw new Error('currentChannelId пустой: открой страницу из канала Mattermost');
+
+            if (newFiles && newFiles.length > 0) {
+                const channelId = getCurrentChannelId();
+                if (!channelId) {
+                    throw new Error('currentChannelId is empty (Mattermost UI state). Open this page from inside a channel.');
                 }
-                fileIds = await uploadFilesToMattermost(cid, files);
+                const ids = await uploadFilesToMattermost(channelId, newFiles);
+                fileIds = ids || [];
             }
 
-            const resp = await apiPost('/api/v1/wall/post', {
+            if (!isEdit) {
+                const body = {
+                    group_alias: groupAlias,
+                    text,
+                    links,
+                    file_ids: fileIds,
+                };
+                const res = await apiPost('/api/v1/wall/post', body);
+                setStatus(`Posted: ${JSON.stringify(res)}`);
+                await refreshPosts(groupAlias);
+                resetToNewPost();
+                return;
+            }
+
+            const body = {
                 group_alias: groupAlias,
+                post_id: selectedPostId,
                 text,
+                keep_attachments: keptAttachments,
+                links,
                 file_ids: fileIds,
-            });
-
-            setStatus(`Пост создан: ${resp.link || 'OK'}`);
-            setText('');
-            setFiles(null);
-        } catch (e: any) {
-            setStatus(`Ошибка: ${e.message}`);
+            };
+            const res = await apiPost('/api/v1/wall/edit', body);
+            setStatus(`Edited: ${JSON.stringify(res)}`);
+            await refreshPosts(groupAlias);
+            // reload post preview after edit
+            if (selectedPostId !== null) {
+                await loadPostForEdit(groupAlias, selectedPostId);
+            }
+        } catch (e) {
+            setError(getErrorMessage(e));
         } finally {
             setBusy(false);
         }
-    }
-
-    async function loadPosts() {
-        setBusy(true);
-        setStatus('');
-        try {
-            const resp = await apiGet(`/api/v1/wall/list?group_alias=${encodeURIComponent(groupAlias)}&count=${listCount}`);
-            setPosts(resp || []);
-        } catch (e: any) {
-            setStatus(`Ошибка: ${e.message}`);
-        } finally {
-            setBusy(false);
-        }
-    }
-
-    async function editPost() {
-        setBusy(true);
-        setStatus('');
-        try {
-            const resp = await apiPost('/api/v1/wall/edit', {
-                group_alias: groupAlias,
-                post_id: editPostId,
-                text: editText,
-                file_ids: [],
-            });
-            setStatus(`Пост обновлён: ${resp.link || 'OK'}`);
-        } catch (e: any) {
-            setStatus(`Ошибка: ${e.message}`);
-        } finally {
-            setBusy(false);
-        }
-    }
+    };
 
     return (
-        <div style={styles.page}>
-            <h2 style={styles.h2}>VK Proxy</h2>
+        <div style={{padding: 16, display: 'flex', gap: 16, alignItems: 'flex-start'}}>
+            <div style={{width: 360}}>
+                <div style={{display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12}}>
+                    <strong>VK Groups</strong>
+                    <button onClick={refreshGroups} disabled={busy}>
+                        ↻
+                    </button>
+                </div>
 
-            <div style={styles.muted}>
-                currentChannelId: {channelId || '(empty)'}
-            </div>
-
-            <div style={{marginTop: 12}}>
-                <div style={styles.label}><b>Группа:</b></div>
-                <select style={styles.select} value={groupAlias} onChange={(e) => setGroupAlias(e.target.value)}>
+                <select
+                    value={groupAlias}
+                    onChange={(e) => setGroupAlias(e.target.value)}
+                    disabled={busy || groups.length === 0}
+                    style={{width: '100%', marginBottom: 16}}
+                >
                     {groups.map((g) => (
-                        <option key={g.alias} value={g.alias}>{g.alias} (id={g.group_id})</option>
+                        <option key={g.alias} value={g.alias}>
+                            {g.alias} ({g.group_id})
+                        </option>
                     ))}
                 </select>
-            </div>
 
-            <hr style={styles.hr}/>
-
-            <div style={{marginBottom: 12}}>
-                <h3 style={styles.h3}>VK user token</h3>
-                <div style={{display: 'flex', gap: 8}}>
-                    <input
-                        style={{flex: 1}}
-                        type="password"
-                        placeholder="VK access_token (user)"
-                        value={token}
-                        onChange={(e) => setToken(e.target.value)}
-                    />
-                    <button onClick={saveToken} style={styles.btnPrimary} disabled={!token}>Сохранить</button>
+                <div style={{display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8}}>
+                    <strong>Recent posts</strong>
+                    <button onClick={() => refreshPosts(groupAlias)} disabled={busy || !groupAlias || (isEdit && !selectedPost)}>
+                        ↻
+                    </button>
+                    <button onClick={resetToNewPost} disabled={busy || !groupAlias || (isEdit && !selectedPost)}>
+                        + New
+                    </button>
                 </div>
-                {tokenStatus && <div style={{marginTop: 6}}>{tokenStatus}</div>}
+
+                {loadingPosts ? (
+                    <div>Loading…</div>
+                ) : (
+                    <div style={{border: '1px solid rgba(0,0,0,0.15)', borderRadius: 6}}>
+                        {posts.map((p) => (
+                            <div
+                                key={p.id}
+                                style={{
+                                    padding: 10,
+                                    borderTop: '1px solid rgba(0,0,0,0.08)',
+                                    background: selectedPostId === p.id ? 'rgba(0,0,0,0.04)' : 'transparent',
+                                }}
+                            >
+                                <div style={{fontSize: 12, opacity: 0.7, marginBottom: 6}}>#{p.id}</div>
+                                <div style={{whiteSpace: 'pre-wrap'}}>{clip(p.text || '', 180) || <i>(empty)</i>}</div>
+                                <div style={{marginTop: 8, display: 'flex', gap: 8}}>
+                                    <button
+                                        onClick={() => setSelectedPostId(p.id)}
+                                        disabled={busy || !groupAlias || (isEdit && !selectedPost)}
+                                        title='Load full post + attachments for editing'
+                                    >
+                                        Edit
+                                    </button>
+                                </div>
+                            </div>
+                        ))}
+                        {posts.length === 0 && <div style={{padding: 10, opacity: 0.7}}>No posts</div>}
+                    </div>
+                )}
             </div>
 
-            <hr/>
-
-            <div style={{marginBottom: 12}}>
-                <h3 style={styles.h3}>Новый пост</h3>
-                <textarea
-                    style={{width: '100%', height: 140}}
-                    placeholder="Текст поста"
-                    value={text}
-                    onChange={(e) => setText(e.target.value)}
-                />
-                <div style={{marginTop: 8}}>
-                    {/* скрытый input */}
-                    <input
-                        ref={fileInputRef}
-                        type="file"
-                        accept="image/*"
-                        multiple
-                        style={{display: 'none'}}
-                        onChange={(e) => setFiles(e.target.files)}
-                    />
-
-                    <div style={styles.row}>
-                        <button
-                        type="button"
-                        style={styles.btn}
-                        onClick={() => fileInputRef.current?.click()}
-                        >
-                        Выбрать изображения…
-                        </button>
-
-                        <button
-                        type="button"
-                        style={styles.btn}
-                        onClick={() => {
-                            setFiles(null);
-                            if (fileInputRef.current) fileInputRef.current.value = '';
-                        }}
-                        disabled={!files || files.length === 0}
-                        >
-                        Очистить
-                        </button>
-
-                        <div style={styles.muted}>
-                        {files && files.length > 0 ? `${files.length} файл(а)` : 'Файлы не выбраны'}
-                        </div>
-                    </div>
-
-                    {files && files.length > 0 && (
-                        <div style={{marginTop: 6, ...styles.muted}}>
-                        {Array.from(files).slice(0, 3).map((f) => f.name).join(', ')}
-                        {files.length > 3 ? ` … +${files.length - 3}` : ''}
+            <div style={{flex: 1, minWidth: 520}}>
+                <div style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12}}>
+                    <strong>{isEdit ? `Edit post #${selectedPostId}` : 'New post'}</strong>
+                    {isEdit && (
+                        <div style={{display: 'flex', gap: 8}}>
+                            <button onClick={() => loadPostForEdit(groupAlias, selectedPostId!)} disabled={busy || loadingPost}>
+                                Reload
+                            </button>
+                            <button onClick={resetToNewPost} disabled={busy}>
+                                Exit edit
+                            </button>
                         </div>
                     )}
                 </div>
 
-                <div style={{marginTop: 8}}>
-                    <button onClick={createPost} style={styles.btnPrimary} disabled={busy || !groupAlias || !text.trim()}>
-                        {busy ? 'Отправляю…' : 'Опубликовать'}
-                    </button>
-                </div>
-            </div>
+                {loadingPost && isEdit && <div style={{marginBottom: 12}}>Loading post…</div>}
 
-            <hr/>
+                {isEdit && selectedPost && (
+                    <div style={{marginBottom: 12, padding: 12, border: '1px solid rgba(0,0,0,0.15)', borderRadius: 6}}>
+                        <div style={{fontSize: 12, opacity: 0.7, marginBottom: 8}}>Current attachments (uncheck to remove)</div>
+                        {(selectedPost.attachments || []).length === 0 ? (
+                            <div style={{opacity: 0.7}}>(no attachments)</div>
+                        ) : (
+                            <div style={{display: 'flex', flexDirection: 'column', gap: 10}}>
+                                {selectedPost.attachments.map((a) => (
+                                    <div
+                                        key={a.attachment}
+                                        style={{
+                                            display: 'flex',
+                                            gap: 10,
+                                            alignItems: 'center',
+                                            padding: 8,
+                                            border: '1px solid rgba(0,0,0,0.1)',
+                                            borderRadius: 6,
+                                        }}
+                                    >
+                                        <input
+                                            type='checkbox'
+                                            checked={keepMap[a.attachment] !== false}
+                                            onChange={() => toggleKeep(a.attachment)}
+                                            disabled={busy}
+                                        />
+                                        <div style={{width: 96, height: 64, display: 'flex', alignItems: 'center'}}>
+                                            {a.thumb_url ? (
+                                                <img
+                                                    src={a.thumb_url}
+                                                    alt={a.kind}
+                                                    style={{maxWidth: '100%', maxHeight: '100%', borderRadius: 4}}
+                                                />
+                                            ) : (
+                                                <div style={{fontSize: 12, opacity: 0.6}}>{a.kind}</div>
+                                            )}
+                                        </div>
+                                        <div style={{flex: 1, minWidth: 0}}>
+                                            <div style={{fontSize: 12, opacity: 0.7}}>{a.kind}</div>
+                                            <div style={{whiteSpace: 'pre-wrap'}}>
+                                                {a.title ? a.title : a.url ? a.url : a.attachment}
+                                            </div>
+                                            {a.size ? (
+                                                <div style={{fontSize: 12, opacity: 0.6}}>{prettySize(a.size)}</div>
+                                            ) : null}
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                )}
 
-            <div style={{marginBottom: 12}}>
-                <h3 style={styles.h3}>Список постов</h3>
-                <div style={{display: 'flex', gap: 8, alignItems: 'center'}}>
-                    <input
-                        type="number"
-                        value={listCount}
-                        min={1}
-                        max={100}
-                        onChange={(e) => setListCount(Number(e.target.value))}
+                <div style={{marginBottom: 10}}>
+                    <div style={{fontSize: 12, opacity: 0.7, marginBottom: 6}}>Text</div>
+                    <textarea
+                        value={text}
+                        onChange={(e) => setText(e.target.value)}
+                        disabled={busy}
+                        rows={8}
+                        style={{width: '100%', resize: 'vertical'}}
                     />
-                    <button onClick={loadPosts} disabled={busy || !groupAlias}>Обновить</button>
                 </div>
-                <div style={{marginTop: 8}}>
-                    {posts.map((p) => (
-                        <div key={p.id} style={{padding: 8, border: '1px solid #ddd', borderRadius: 6, marginBottom: 8}}>
-                            <div><b>id={p.id}</b></div>
-                            <div style={{whiteSpace: 'pre-wrap'}}>{p.text}</div>
+
+                <div style={{marginBottom: 10}}>
+                    <div style={{fontSize: 12, opacity: 0.7, marginBottom: 6}}>Links (one per line, optional)</div>
+                    <textarea
+                        value={linksRaw}
+                        onChange={(e) => setLinksRaw(e.target.value)}
+                        disabled={busy}
+                        rows={3}
+                        style={{width: '100%', resize: 'vertical'}}
+                        placeholder='https://example.com\nhttps://...'
+                    />
+                </div>
+
+                <div style={{marginBottom: 10}}>
+                    <div style={{fontSize: 12, opacity: 0.7, marginBottom: 6}}>Add files (images / videos / docs)</div>
+                    <input
+                        type='file'
+                        multiple
+                        onChange={(e) => onPickFiles(e.target.files)}
+                        disabled={busy}
+                        style={{display: 'block', marginBottom: 8}}
+                    />
+                    {newFiles && newFiles.length > 0 && (
+                        <div style={{fontSize: 12, opacity: 0.8}}>
+                            Selected: {Array.from(newFiles).map((f) => f.name).join(', ')}{' '}
+                            <button onClick={() => setNewFiles(null)} disabled={busy}>
+                                Clear
+                            </button>
                         </div>
-                    ))}
+                    )}
                 </div>
-            </div>
 
-            <hr/>
-
-            <div style={{marginBottom: 12}}>
-                <h3 style={styles.h3}>Редактировать пост</h3>
-                <div style={{display: 'flex', gap: 8, marginBottom: 8}}>
-                    <input
-                        type="number"
-                        placeholder="post_id"
-                        value={editPostId || ''}
-                        onChange={(e) => setEditPostId(Number(e.target.value))}
-                    />
-                </div>
-                <textarea
-                    style={{width: '100%', height: 120}}
-                    placeholder="Новый текст"
-                    value={editText}
-                    onChange={(e) => setEditText(e.target.value)}
-                />
-                <div style={{marginTop: 8}}>
-                    <button onClick={editPost} disabled={busy || !groupAlias || editPostId <= 0 || !editText.trim()}>
-                        {busy ? 'Сохраняю…' : 'Сохранить'}
+                <div style={{display: 'flex', gap: 10, alignItems: 'center'}}>
+                    <button onClick={submit} disabled={busy || !groupAlias || (isEdit && !selectedPost)}>
+                        {busy ? 'Working…' : isEdit ? 'Save changes' : 'Post'}
                     </button>
+                    {status && <div style={{fontSize: 12, opacity: 0.8}}>{status}</div>}
                 </div>
-            </div>
 
-            {status && <div style={styles.status}>{status}</div>}
+                {error && (
+                    <div style={{marginTop: 12, color: 'crimson', whiteSpace: 'pre-wrap'}}>
+                        {error}
+                    </div>
+                )}
+            </div>
         </div>
     );
 }
