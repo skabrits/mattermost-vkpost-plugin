@@ -60,12 +60,31 @@ const getErrorMessage = (e: any) => {
 const getCurrentChannelId = (): string => {
     const w = window as any;
     const store = w?.mmReduxStore;
+    let channel_id;
     try {
         const state = store?.getState?.();
-        return state?.entities?.channels?.currentChannelId || '';
+        channel_id = state?.entities?.channels?.currentChannelId || '';
     } catch {
+        channel_id = '';
+    }
+
+    if (channel_id === '') {
+        // normal URL: /plug/.../vkproxy?channel_id=...
+        const s = new URLSearchParams(window.location.search);
+        const v1 = s.get('channel_id');
+        if (v1) return v1;
+
+        // hash URL: #/plug/.../vkproxy?channel_id=...
+        const idx = window.location.hash.indexOf('?');
+        if (idx !== -1) {
+            const hs = new URLSearchParams(window.location.hash.slice(idx + 1));
+            const v2 = hs.get('channel_id');
+            if (v2) return v2;
+        }
         return '';
     }
+
+    return channel_id;
 };
 
 const normalizeLinks = (raw: string): string[] => {
