@@ -12,7 +12,12 @@
     "MM_ADMIN_USER_ID": {
       "username": "admin",
       "user_id": "MM_ADMIN_USER_ID",
-      "admin": true
+      "role": "admin"
+    },
+    "MM_WRITER_USER_ID": {
+      "username": "writer",
+      "user_id": "MM_WRITER_USER_ID",
+      "role": "writer"
     }
   }
 }

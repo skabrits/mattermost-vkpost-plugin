@@ -6,7 +6,7 @@ RUN --mount=type=cache,target=/root/.npm npm i -D style-loader css-loader
 COPY webapp/. ./
 RUN npm run build    # должен положить main.js в webapp/dist
 
-FROM golang:1.24.6 as build
+FROM golang:1.25.8 as build
 WORKDIR /src
 COPY go.mod ./
 COPY server ./server

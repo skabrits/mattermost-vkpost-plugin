@@ -2,7 +2,7 @@
   "id": "com.example.vkpost",
   "name": "VkPost for Mattermost",
   "description": "Slash-команды для постинга в группу в VK.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "min_server_version": "9.0.0",
   "server": {
     "executable": "server/dist/plugin-linux-amd64"

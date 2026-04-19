@@ -1,32 +1,26 @@
-/* VK Proxy Page styles
-   Uses Mattermost theme CSS variables (center-channel / button variables).
-   Should look readable in both light/dark themes.
-*/
-
 .vkproxyPage {
     padding: 16px;
     display: flex;
     gap: 16px;
     align-items: flex-start;
-
     color: var(--center-channel-color, #1f1f1f);
     background: var(--center-channel-bg, transparent);
 }
 
 .vkproxyLeft {
-    width: 360px;
+    width: 380px;
 }
 
 .vkproxyRight {
     flex: 1;
-    min-width: 520px;
+    min-width: 620px;
 }
 
 .vkproxyCard {
-    border: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.18);
+    border: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.16);
     background: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.04);
-    border-radius: 8px;
-    padding: 12px;
+    border-radius: 10px;
+    padding: 14px;
 }
 
 .vkproxyHeader {
@@ -38,7 +32,7 @@
 }
 
 .vkproxyHeader--sub {
-    margin-top: 4px;
+    margin-top: 6px;
     margin-bottom: 8px;
 }
 
@@ -48,7 +42,42 @@
     align-items: center;
 }
 
-/* Controls */
+.vkproxyRole {
+    font-size: 12px;
+    padding: 4px 8px;
+    border-radius: 12px;
+    background: rgba(var(--button-bg-rgb, 28, 88, 217), 0.15);
+    color: var(--button-bg, #1c58d9);
+    font-weight: 600;
+    text-transform: uppercase;
+}
+
+.vkproxyTabs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 12px;
+}
+
+.vkproxyTab {
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.18);
+    background: transparent;
+    color: var(--center-channel-color, #1f1f1f);
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.vkproxyTab--active {
+    background: rgba(var(--button-bg-rgb, 28, 88, 217), 0.12);
+    border-color: rgba(var(--button-bg-rgb, 28, 88, 217), 0.4);
+    color: var(--button-bg, #1c58d9);
+}
+
+.vkproxyField {
+    margin-bottom: 12px;
+}
 
 .vkproxyLabel {
     font-size: 12px;
@@ -56,18 +85,14 @@
     color: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.75);
 }
 
-.vkproxyField {
-    margin-bottom: 10px;
-}
-
 .vkproxyControl {
     width: 100%;
     padding: 8px 10px;
-    border-radius: 4px;
-
+    border-radius: 6px;
     border: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.22);
     background: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.06);
     color: var(--center-channel-color, #1f1f1f);
+    box-sizing: border-box;
 }
 
 .vkproxyControl:focus {
@@ -75,36 +100,18 @@
     box-shadow: 0 0 0 2px rgba(var(--button-bg-rgb, 28, 88, 217), 0.25);
 }
 
-.vkproxyControl:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-}
-
 .vkproxyTextarea {
     resize: vertical;
 }
 
-/* Buttons */
-
 .vkproxyButton {
     padding: 8px 12px;
-    border-radius: 4px;
+    border-radius: 6px;
     font-weight: 600;
-
     border: none;
     background: var(--button-bg, #1c58d9);
-    color: var(--button-color, #ffffff);
+    color: var(--button-color, #fff);
     cursor: pointer;
-}
-
-.vkproxyButton:hover {
-    filter: brightness(1.05);
-}
-
-.vkproxyButton:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-    filter: none;
 }
 
 .vkproxyButton--ghost {
@@ -113,52 +120,13 @@
     border: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.25);
 }
 
-.vkproxyButton--ghost:hover {
-    background: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.06);
-    filter: none;
-}
-
-.vkproxyIconButton {
-    padding: 6px 10px;
-    border-radius: 6px;
-
-    background: transparent;
-    color: var(--center-channel-color, #1f1f1f);
-    border: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.22);
-    cursor: pointer;
-}
-
-.vkproxyIconButton:hover {
-    background: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.06);
-}
-
-.vkproxyIconButton:disabled {
+.vkproxyButton:disabled {
     opacity: 0.6;
     cursor: not-allowed;
 }
-
-.vkproxyLinkButton {
-    background: transparent;
-    border: none;
-    padding: 0;
-    color: var(--button-bg, #1c58d9);
-    cursor: pointer;
-    font-weight: 600;
-}
-
-.vkproxyLinkButton:hover {
-    text-decoration: underline;
-}
-
-.vkproxyLinkButton:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-}
-
-/* Posts list */
 
 .vkproxyPostsList {
-    border: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.18);
+    border: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.16);
     border-radius: 8px;
     overflow: hidden;
     background: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.02);
@@ -166,7 +134,7 @@
 
 .vkproxyPostItem {
     padding: 10px;
-    border-top: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.10);
+    border-top: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.1);
 }
 
 .vkproxyPostItem:first-child {
@@ -174,31 +142,32 @@
 }
 
 .vkproxyPostItem--active {
-    background: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.06);
+    background: rgba(var(--button-bg-rgb, 28, 88, 217), 0.08);
 }
 
 .vkproxyMeta {
     font-size: 12px;
-    color: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.70);
+    color: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.7);
     margin-bottom: 6px;
 }
 
 .vkproxyPostText {
     white-space: pre-wrap;
+    word-break: break-word;
 }
 
-.vkproxyRow {
+.vkproxyRow,
+.vkproxyActions {
     margin-top: 8px;
     display: flex;
     gap: 8px;
+    flex-wrap: wrap;
 }
-
-/* Attachments */
 
 .vkproxyPanel {
     margin-bottom: 12px;
     padding: 12px;
-    border: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.18);
+    border: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.16);
     border-radius: 8px;
     background: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.02);
 }
@@ -206,7 +175,7 @@
 .vkproxyAttachmentList {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
 }
 
 .vkproxyAttachmentItem {
@@ -216,76 +185,56 @@
     padding: 8px;
     border: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.12);
     border-radius: 8px;
-    cursor: pointer;
 }
 
-.vkproxyCheckbox {
-    cursor: pointer;
-}
-
-.vkproxyThumb {
-    width: 96px;
-    height: 64px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    overflow: hidden;
-}
-
-.vkproxyThumbImg {
-    max-width: 100%;
-    max-height: 100%;
-    border-radius: 4px;
-}
-
-.vkproxyAttachmentText {
+.vkproxyAttachmentBody {
     flex: 1;
     min-width: 0;
 }
 
-.vkproxyWrap {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+.vkproxyAttachmentTitle {
+    font-weight: 600;
+    word-break: break-word;
 }
-
-/* File picker */
-
-.vkproxyFileInput {
-    display: none;
-}
-
-.vkproxyFileRow {
-    display: flex;
-    gap: 10px;
-    align-items: center;
-}
-
-/* Status / misc */
 
 .vkproxyMuted {
-    color: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.70);
+    color: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.68);
+    font-size: 12px;
 }
 
 .vkproxyStatus {
-    font-size: 12px;
-    color: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.78);
-}
-
-.vkproxySmall {
-    margin-top: 6px;
-    font-size: 12px;
-    color: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.78);
-    overflow-wrap: anywhere;
-}
-
-.vkproxyActions {
-    display: flex;
-    gap: 10px;
-    align-items: center;
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: rgba(52, 168, 83, 0.16);
 }
 
 .vkproxyError {
     margin-top: 12px;
-    white-space: pre-wrap;
-    color: var(--error-text, #d24b4e);
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: rgba(217, 48, 37, 0.16);
+}
+
+.vkproxyLinkButton {
+    color: var(--button-bg, #1c58d9);
+    text-decoration: none;
+    font-weight: 600;
+}
+
+.vkproxyHiddenInput {
+    display: none;
+}
+
+.vkproxyDeniedTitle {
+    font-size: 18px;
+    font-weight: 700;
+    margin-bottom: 8px;
+}
+
+.vkproxyWikiPreview {
+    border: 1px solid rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.12);
+    border-radius: 8px;
+    padding: 12px;
+    background: rgba(var(--center-channel-color-rgb, 0, 0, 0), 0.03);
 }

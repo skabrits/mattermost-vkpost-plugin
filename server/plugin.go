@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,10 +34,11 @@ type configuration struct {
 type Plugin struct {
 	plugin.MattermostPlugin
 
-	confPath string
-	mu       sync.RWMutex
-	cfg      *Config
-	httpc    *http.Client
+	confPath    string
+	mu          sync.RWMutex
+	cfg         *Config
+	httpc       *http.Client
+	cleanupStop chan struct{}
 }
 
 type Config struct {
@@ -53,17 +57,23 @@ type VKGroup struct {
 type User struct {
 	Username string `json:"username"`
 	UserID   string `json:"user_id"`
-	Admin    bool   `json:"admin"`
+	Role     string `json:"role,omitempty"`
+	Admin    bool   `json:"admin,omitempty"` // legacy compatibility
 
-	VkUserAccessToken string `json:"vk_user_access_token,omitempty"` // NEW
+	VkUserAccessToken string `json:"vk_user_access_token,omitempty"`
 }
 
 // ===== VK API constants / types =====
 
 const (
-	vkAPIBaseURL    = "https://api.vk.com/method"
-	vkAPIVersion    = "5.131"
-	vkOAuthTokenURL = "https://id.vk.com/oauth2/auth"
+	vkAPIBaseURL         = "https://api.vk.com/method"
+	vkAPIVersion         = "5.131"
+	vkOAuthTokenURL      = "https://id.vk.com/oauth2/auth"
+	roleWriter           = "writer"
+	roleAdmin            = "admin"
+	tempBlobMaxAge       = 6 * time.Hour
+	tempBlobCleanupEvery = 1 * time.Hour
+	maxUploadBytes       = 200 << 20 // 200 MiB per request
 )
 
 type VkApiError struct {
@@ -145,6 +155,8 @@ type apiWallAttachment struct {
 type apiWallPostFull struct {
 	ID          int                 `json:"id"`
 	Text        string              `json:"text"`
+	Date        int64               `json:"date,omitempty"`
+	PublishDate int64               `json:"publish_date,omitempty"`
 	Attachments []apiWallAttachment `json:"attachments"`
 }
 
@@ -152,6 +164,8 @@ type apiWallPostFull struct {
 type vkWallPostFull struct {
 	ID          int                `json:"id"`
 	Text        string             `json:"text"`
+	Date        int64              `json:"date,omitempty"`
+	PublishDate int64              `json:"publish_date,omitempty"`
 	Attachments []vkWallAttachment `json:"attachments"`
 }
 
@@ -214,13 +228,91 @@ type savedPhoto struct {
 }
 
 type wallPost struct {
-	ID   int    `json:"id"`
-	Text string `json:"text"`
+	ID          int    `json:"id"`
+	Text        string `json:"text"`
+	Date        int64  `json:"date,omitempty"`
+	PublishDate int64  `json:"publish_date,omitempty"`
 }
 
 type wallGetResponse struct {
 	Count int        `json:"count"`
 	Items []wallPost `json:"items"`
+}
+
+type apiMeResponse struct {
+	Allowed  bool   `json:"allowed"`
+	Role     string `json:"role,omitempty"`
+	Username string `json:"username,omitempty"`
+}
+
+type apiBlobInfo struct {
+	ID        string `json:"id"`
+	Filename  string `json:"filename"`
+	MimeType  string `json:"mime_type"`
+	Size      int64  `json:"size"`
+	CreatedAt string `json:"created_at"`
+}
+
+type tempBlobMeta struct {
+	ID          string    `json:"id"`
+	OwnerUserID string    `json:"owner_user_id"`
+	Filename    string    `json:"filename"`
+	MimeType    string    `json:"mime_type"`
+	Size        int64     `json:"size"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type apiScheduleReq struct {
+	GroupAlias string   `json:"group_alias"`
+	Text       string   `json:"text"`
+	BlobIDs    []string `json:"blob_ids,omitempty"`
+	Links      []string `json:"links,omitempty"`
+	PublishAt  string   `json:"publish_at,omitempty"` // RFC3339
+}
+
+type apiScheduleEditReq struct {
+	GroupAlias      string    `json:"group_alias"`
+	PostID          int       `json:"post_id"`
+	Text            string    `json:"text"`
+	KeepAttachments *[]string `json:"keep_attachments,omitempty"`
+	BlobIDs         []string  `json:"blob_ids,omitempty"`
+	Links           []string  `json:"links,omitempty"`
+	PublishAt       string    `json:"publish_at,omitempty"` // RFC3339
+}
+
+type apiPublishNowReq struct {
+	GroupAlias string `json:"group_alias"`
+	PostID     int    `json:"post_id"`
+}
+
+type apiDeletePostReq struct {
+	GroupAlias string `json:"group_alias"`
+	PostID     int    `json:"post_id"`
+}
+
+type apiWikiPageReq struct {
+	GroupAlias string `json:"group_alias"`
+	PageID     int    `json:"page_id,omitempty"`
+	Title      string `json:"title,omitempty"`
+	Source     string `json:"source"`
+}
+
+type apiWikiPageLite struct {
+	PageID  int    `json:"page_id"`
+	Title   string `json:"title"`
+	ViewURL string `json:"view_url,omitempty"`
+	Edited  int64  `json:"edited,omitempty"`
+	Views   int    `json:"views,omitempty"`
+}
+
+type apiWikiPageFull struct {
+	PageID  int    `json:"page_id"`
+	Title   string `json:"title"`
+	Source  string `json:"source,omitempty"`
+	HTML    string `json:"html,omitempty"`
+	ViewURL string `json:"view_url,omitempty"`
+	Edited  int64  `json:"edited,omitempty"`
+	Views   int    `json:"views,omitempty"`
 }
 
 // ===== Mattermost plugin lifecycle =====
@@ -246,6 +338,8 @@ func (p *Plugin) OnActivate() error {
 	}
 
 	p.httpc = &http.Client{Timeout: 60 * time.Second}
+	p.cleanupStop = make(chan struct{})
+	go p.cleanupLoop()
 
 	commands := []struct {
 		trigger string
@@ -255,9 +349,9 @@ func (p *Plugin) OnActivate() error {
 		{"vk_list_posts", "/vk_list_posts <group_alias> [count] — показать последние посты в группе VK"},
 		{"vk_edit_post", "/vk_edit_post <group_alias> <post_id> <message> [attachments...] — отредактировать пост в группе VK"},
 
-		{"vk_add_user", "/vk_add_user <username> — добавить пользователя (админ)"},
+		{"vk_add_user", "/vk_add_user <username> [writer|admin] — добавить пользователя или обновить его роль (админ)"},
 		{"vk_remove_user", "/vk_remove_user <username|id> — удалить пользователя (админ)"},
-		{"vk_list_users", "/vk_list_users — список пользователей (админ)"},
+		{"vk_list_users", "/vk_list_users — список пользователей и ролей (админ)"},
 
 		{"vk_add_group", "/vk_add_group <alias> <group_id> [group_token] — добавить группу VK (админ)"},
 		{"vk_remove_group", "/vk_remove_group <alias> — удалить группу VK (админ)"},
@@ -275,6 +369,14 @@ func (p *Plugin) OnActivate() error {
 	return nil
 }
 
+func (p *Plugin) OnDeactivate() error {
+	if p.cleanupStop != nil {
+		close(p.cleanupStop)
+		p.cleanupStop = nil
+	}
+	return nil
+}
+
 // ===== config file load / write =====
 
 func (p *Plugin) ensureConfig() error {
@@ -283,6 +385,9 @@ func (p *Plugin) ensureConfig() error {
 
 	if err := os.MkdirAll(filepath.Dir(p.confPath), 0o755); err != nil {
 		return fmt.Errorf("mkdir config dir: %w", err)
+	}
+	if err := os.MkdirAll(p.tempBlobDir(), 0o755); err != nil {
+		return fmt.Errorf("mkdir temp blob dir: %w", err)
 	}
 
 	if _, err := os.Stat(p.confPath); os.IsNotExist(err) {
@@ -293,6 +398,7 @@ func (p *Plugin) ensureConfig() error {
 			VKGroups:         map[string]*VKGroup{},
 			Users:            map[string]*User{},
 		}
+		normalizeConfigLocked(def)
 		if err := writeJSON(p.confPath, def); err != nil {
 			return err
 		}
@@ -304,12 +410,7 @@ func (p *Plugin) ensureConfig() error {
 	if err := readJSON(p.confPath, &cfg); err != nil {
 		return err
 	}
-	if cfg.VKGroups == nil {
-		cfg.VKGroups = map[string]*VKGroup{}
-	}
-	if cfg.Users == nil {
-		cfg.Users = map[string]*User{}
-	}
+	normalizeConfigLocked(&cfg)
 	p.cfg = &cfg
 	return nil
 }
@@ -328,6 +429,183 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	return os.WriteFile(path, b, 0o644)
+}
+
+func normalizeUserRole(u *User) string {
+	if u == nil {
+		return ""
+	}
+	role := strings.ToLower(strings.TrimSpace(u.Role))
+	switch role {
+	case roleAdmin, roleWriter:
+		return role
+	}
+	if u.Admin {
+		return roleAdmin
+	}
+	return roleWriter
+}
+
+func userIsAdmin(u *User) bool {
+	return normalizeUserRole(u) == roleAdmin
+}
+
+func userCanWrite(u *User) bool {
+	role := normalizeUserRole(u)
+	return role == roleAdmin || role == roleWriter
+}
+
+func normalizeConfigLocked(cfg *Config) {
+	if cfg.VKGroups == nil {
+		cfg.VKGroups = map[string]*VKGroup{}
+	}
+	if cfg.Users == nil {
+		cfg.Users = map[string]*User{}
+	}
+	for _, u := range cfg.Users {
+		if u == nil {
+			continue
+		}
+		u.Role = normalizeUserRole(u)
+		u.Admin = u.Role == roleAdmin
+	}
+}
+
+func (p *Plugin) dataDir() string {
+	return filepath.Dir(p.confPath)
+}
+
+func (p *Plugin) tempBlobDir() string {
+	return filepath.Join(p.dataDir(), "temp_blobs")
+}
+
+func (p *Plugin) tempBlobMetaPath(id string) string {
+	return filepath.Join(p.tempBlobDir(), id+".json")
+}
+
+func (p *Plugin) tempBlobDataPath(id string) string {
+	return filepath.Join(p.tempBlobDir(), id+".bin")
+}
+
+func (p *Plugin) cleanupLoop() {
+	ticker := time.NewTicker(tempBlobCleanupEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if err := p.cleanupExpiredTempBlobs(tempBlobMaxAge); err != nil {
+				p.logf("temp blob cleanup error: %v", err)
+			}
+		case <-p.cleanupStop:
+			return
+		}
+	}
+}
+
+func randomIDHex(n int) (string, error) {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func (p *Plugin) saveTempBlob(ownerUserID, filename, mimeType string, data []byte) (*tempBlobMeta, error) {
+	if ownerUserID == "" {
+		return nil, errors.New("empty ownerUserID")
+	}
+	if err := os.MkdirAll(p.tempBlobDir(), 0o755); err != nil {
+		return nil, err
+	}
+	id, err := randomIDHex(16)
+	if err != nil {
+		return nil, err
+	}
+	meta := &tempBlobMeta{
+		ID:          id,
+		OwnerUserID: ownerUserID,
+		Filename:    filename,
+		MimeType:    mimeType,
+		Size:        int64(len(data)),
+		CreatedAt:   time.Now().UTC(),
+	}
+	if err := os.WriteFile(p.tempBlobDataPath(id), data, 0o600); err != nil {
+		return nil, err
+	}
+	if err := writeJSON(p.tempBlobMetaPath(id), meta); err != nil {
+		_ = os.Remove(p.tempBlobDataPath(id))
+		return nil, err
+	}
+	return meta, nil
+}
+
+func (p *Plugin) loadTempBlob(id, ownerUserID string) (*tempBlobMeta, []byte, error) {
+	var meta tempBlobMeta
+	if err := readJSON(p.tempBlobMetaPath(id), &meta); err != nil {
+		return nil, nil, err
+	}
+	if meta.OwnerUserID != ownerUserID {
+		return nil, nil, errors.New("blob does not belong to current user")
+	}
+	data, err := os.ReadFile(p.tempBlobDataPath(id))
+	if err != nil {
+		return nil, nil, err
+	}
+	return &meta, data, nil
+}
+
+func (p *Plugin) deleteTempBlob(id string) error {
+	_ = os.Remove(p.tempBlobDataPath(id))
+	_ = os.Remove(p.tempBlobMetaPath(id))
+	return nil
+}
+
+func (p *Plugin) deleteTempBlobs(ids []string) {
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		_ = p.deleteTempBlob(id)
+	}
+}
+
+func (p *Plugin) cleanupExpiredTempBlobs(maxAge time.Duration) error {
+	entries, err := os.ReadDir(p.tempBlobDir())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	deadline := time.Now().UTC().Add(-maxAge)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(entry.Name(), ".json")
+		var meta tempBlobMeta
+		if err := readJSON(filepath.Join(p.tempBlobDir(), entry.Name()), &meta); err != nil {
+			_ = p.deleteTempBlob(id)
+			continue
+		}
+		if meta.CreatedAt.Before(deadline) {
+			_ = p.deleteTempBlob(id)
+		}
+	}
+	return nil
+}
+
+func parsePublishAtRFC3339(raw string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return 0, fmt.Errorf("publish_at must be RFC3339: %w", err)
+	}
+	return t.UTC().Unix(), nil
 }
 
 // ===== logging =====
@@ -435,10 +713,7 @@ func (p *Plugin) isAdmin(userID string) bool {
 	if p.cfg == nil {
 		return false
 	}
-	if u := p.cfg.Users[userID]; u != nil {
-		return u.Admin
-	}
-	return false
+	return userIsAdmin(p.cfg.Users[userID])
 }
 
 // ensures that user is present in cfg.Users – no auto-registration
@@ -449,9 +724,10 @@ func (p *Plugin) ensureKnownUser(userID string) (*User, error) {
 		return nil, errors.New("конфиг не загружен")
 	}
 	u := p.cfg.Users[userID]
-	if u == nil {
+	if u == nil || !userCanWrite(u) {
 		return nil, fmt.Errorf("Вы не добавлены в список разрешённых пользователей. Обратитесь к администратору.")
 	}
+	u.Role = normalizeUserRole(u)
 	return u, nil
 }
 
@@ -504,12 +780,19 @@ func (p *Plugin) handleAddUser(args *model.CommandArgs, text string) (*model.Com
 		return resp("Доступ только для администратора.", args.ChannelId), nil
 	}
 	parts := fields(text)
-	if len(parts) != 1 {
-		return resp("Синтаксис: /vk_add_user <username>", args.ChannelId), nil
+	if len(parts) < 1 || len(parts) > 2 {
+		return resp("Синтаксис: /vk_add_user <username> [writer|admin]", args.ChannelId), nil
 	}
 	username := strings.TrimSpace(parts[0])
+	role := roleWriter
+	if len(parts) == 2 {
+		role = strings.ToLower(strings.TrimSpace(parts[1]))
+	}
+	if role != roleWriter && role != roleAdmin {
+		return resp("Роль должна быть writer или admin.", args.ChannelId), nil
+	}
 	if username == "" {
-		return resp("Синтаксис: /vk_add_user <username>", args.ChannelId), nil
+		return resp("Синтаксис: /vk_add_user <username> [writer|admin]", args.ChannelId), nil
 	}
 	mmUser, appErr := p.API.GetUserByUsername(username)
 	if appErr != nil {
@@ -519,20 +802,20 @@ func (p *Plugin) handleAddUser(args *model.CommandArgs, text string) (*model.Com
 		if cfg.Users == nil {
 			cfg.Users = map[string]*User{}
 		}
-		if _, exists := cfg.Users[mmUser.Id]; exists {
-			return fmt.Errorf("пользователь уже добавлен")
+		u := cfg.Users[mmUser.Id]
+		if u == nil {
+			u = &User{Username: mmUser.Username, UserID: mmUser.Id}
+			cfg.Users[mmUser.Id] = u
 		}
-		cfg.Users[mmUser.Id] = &User{
-			Username: mmUser.Username,
-			UserID:   mmUser.Id,
-			Admin:    false,
-		}
+		u.Username = mmUser.Username
+		u.Role = role
+		u.Admin = role == roleAdmin
 		return nil
 	})
 	if err != nil {
 		return resp("Ошибка: "+err.Error(), args.ChannelId), nil
 	}
-	return resp("Добавлен пользователь: "+username, args.ChannelId), nil
+	return resp(fmt.Sprintf("Пользователь %s установлен как %s", username, role), args.ChannelId), nil
 }
 
 func (p *Plugin) handleRemoveUser(args *model.CommandArgs, text string) (*model.CommandResponse, *model.AppError) {
@@ -773,7 +1056,7 @@ func (p *Plugin) handleVkListPosts(args *model.CommandArgs, text string) (*model
 		}
 	}
 
-	posts, err := p.listGroupPosts(gid, token, count)
+	posts, err := p.listGroupPosts(gid, token, count, "")
 	if err != nil {
 		var vkErr *VkApiError
 		if errors.As(err, &vkErr) {
@@ -1027,8 +1310,10 @@ func (p *Plugin) getGroupWallPostFull(groupID int, token string, postID int) (*a
 
 	vp := items[0]
 	out := &apiWallPostFull{
-		ID:   vp.ID,
-		Text: vp.Text,
+		ID:          vp.ID,
+		Text:        vp.Text,
+		Date:        vp.Date,
+		PublishDate: vp.PublishDate,
 		Attachments: make([]apiWallAttachment, 0),
 	}
 	for _, a := range vp.Attachments {
@@ -1039,7 +1324,7 @@ func (p *Plugin) getGroupWallPostFull(groupID int, token string, postID int) (*a
 	return out, nil
 }
 
-func (p *Plugin) postToGroupWall(groupID int, token string, message string, attachments []string) (int, error) {
+func (p *Plugin) postToGroupWall(groupID int, token string, message string, attachments []string, publishDate int64) (int, error) {
 	ownerID := -groupID
 	params := url.Values{}
 	params.Set("owner_id", strconv.Itoa(ownerID))
@@ -1047,10 +1332,11 @@ func (p *Plugin) postToGroupWall(groupID int, token string, message string, atta
 	params.Set("message", message)
 	params.Set("access_token", token)
 	params.Set("v", vkAPIVersion)
-	// Для wall.post нет смысла "форсировать" параметр attachments.
-	// Передаём только если есть реальные вложения.
 	if len(attachments) > 0 {
 		params.Set("attachments", strings.Join(attachments, ","))
+	}
+	if publishDate > 0 {
+		params.Set("publish_date", strconv.FormatInt(publishDate, 10))
 	}
 
 	raw, err := p.vkRequest("wall.post", params)
@@ -1070,7 +1356,7 @@ func (p *Plugin) postToGroupWall(groupID int, token string, message string, atta
 	return resp.PostID, nil
 }
 
-func (p *Plugin) editGroupWallPost(groupID int, token string, postID int, message string, attachments []string, forceAttachments bool) (int, error) {
+func (p *Plugin) editGroupWallPost(groupID int, token string, postID int, message string, attachments []string, forceAttachments bool, publishDate int64, forcePublishDate bool) (int, error) {
 	ownerID := -groupID
 	params := url.Values{}
 	params.Set("owner_id", strconv.Itoa(ownerID))
@@ -1078,12 +1364,13 @@ func (p *Plugin) editGroupWallPost(groupID int, token string, postID int, messag
 	params.Set("message", message)
 	params.Set("access_token", token)
 	params.Set("v", vkAPIVersion)
-	// Для wall.edit: если forceAttachments=true, то пользователь явно управляет вложениями.
-	// В частности, если attachments пуст, мы всё равно передаём attachments="" чтобы попытаться очистить вложения.
 	if forceAttachments {
 		params.Set("attachments", strings.Join(attachments, ","))
 	} else if len(attachments) > 0 {
 		params.Set("attachments", strings.Join(attachments, ","))
+	}
+	if forcePublishDate {
+		params.Set("publish_date", strconv.FormatInt(publishDate, 10))
 	}
 
 	raw, err := p.vkRequest("wall.edit", params)
@@ -1108,7 +1395,7 @@ func (p *Plugin) editGroupWallPost(groupID int, token string, postID int, messag
 	return postID, nil
 }
 
-func (p *Plugin) listGroupPosts(groupID int, token string, count int) ([]wallPost, error) {
+func (p *Plugin) listGroupPosts(groupID int, token string, count int, filter string) ([]wallPost, error) {
 	if count <= 0 {
 		count = 10
 	}
@@ -1120,6 +1407,9 @@ func (p *Plugin) listGroupPosts(groupID int, token string, count int) ([]wallPos
 	params.Set("count", strconv.Itoa(count))
 	params.Set("access_token", token)
 	params.Set("v", vkAPIVersion)
+	if strings.TrimSpace(filter) != "" {
+		params.Set("filter", strings.TrimSpace(filter))
+	}
 
 	raw, err := p.vkRequest("wall.get", params)
 	if err != nil {
@@ -1131,6 +1421,38 @@ func (p *Plugin) listGroupPosts(groupID int, token string, count int) ([]wallPos
 		return nil, err
 	}
 	return resp.Items, nil
+}
+
+func (p *Plugin) publishScheduledGroupWallPost(groupID int, token string, postID int) (int, error) {
+	params := url.Values{}
+	params.Set("owner_id", strconv.Itoa(-groupID))
+	params.Set("post_id", strconv.Itoa(postID))
+	params.Set("access_token", token)
+	params.Set("v", vkAPIVersion)
+	raw, err := p.vkRequest("wall.post", params)
+	if err != nil {
+		return 0, err
+	}
+	var resp struct {
+		PostID int `json:"post_id"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return 0, fmt.Errorf("wall.post publish postponed decode: %w", err)
+	}
+	if resp.PostID == 0 {
+		return postID, nil
+	}
+	return resp.PostID, nil
+}
+
+func (p *Plugin) deleteGroupWallPost(groupID int, token string, postID int) error {
+	params := url.Values{}
+	params.Set("owner_id", strconv.Itoa(-groupID))
+	params.Set("post_id", strconv.Itoa(postID))
+	params.Set("access_token", token)
+	params.Set("v", vkAPIVersion)
+	_, err := p.vkRequest("wall.delete", params)
+	return err
 }
 
 func (p *Plugin) refreshAccessToken(refreshToken, clientID, clientSecret string) (string, string, int, error) {
@@ -1207,7 +1529,7 @@ func (p *Plugin) ensureAdminAccessToken(reason string) (string, error) {
 		token = acc
 		if newRef != "" && newRef != cfg.AdminUserToken {
 			p.riskyLogf("ВНИМАНИЕ: VK выдал новый admin refresh_token. "+
-				"Обновите admin_user_token в config.json на значение ниже:\n%s", newRef)
+				"Обновите admin_user_token в config.json на значение ниже:\n%s***", newRef[:4])
 			cfg.AdminUserToken = newRef
 		}
 		return nil
@@ -1276,9 +1598,9 @@ func (p *Plugin) vkPostOrEdit(alias string, editPostID int, message string, imag
 	if editPostID > 0 {
 		// В CLI-командах вложения не форсируем: если пользователь не передал новые вложения,
 		// оставляем текущие VK-attachments как есть.
-		postID, err = p.editGroupWallPost(gid, wallToken, editPostID, message, finalAttachments, false)
+		postID, err = p.editGroupWallPost(gid, wallToken, editPostID, message, finalAttachments, false, 0, false)
 	} else {
-		postID, err = p.postToGroupWall(gid, wallToken, message, finalAttachments)
+		postID, err = p.postToGroupWall(gid, wallToken, message, finalAttachments, 0)
 	}
 	if err != nil {
 		return 0, 0, err
@@ -1435,20 +1757,25 @@ func (p *Plugin) requireKnownUserHTTP(c *plugin.Context, r *http.Request) (strin
 
 func (p *Plugin) getVkUserTokenFor(uid string) (string, error) {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
 	if p.cfg == nil {
+		p.mu.RUnlock()
 		return "", errors.New("config не загружен")
 	}
 	u := p.cfg.Users[uid]
-	if u != nil && strings.TrimSpace(u.VkUserAccessToken) != "" {
-		return strings.TrimSpace(u.VkUserAccessToken), nil
+	adminAccessToken := strings.TrimSpace(p.cfg.AdminAccessToken)
+	adminUserToken := strings.TrimSpace(p.cfg.AdminUserToken)
+	userToken := ""
+	if u != nil {
+		userToken = strings.TrimSpace(u.VkUserAccessToken)
 	}
-	// fallback (legacy): глобальный admin access token, если задан
-	if strings.TrimSpace(p.cfg.AdminAccessToken) != "" {
-		return strings.TrimSpace(p.cfg.AdminAccessToken), nil
+	p.mu.RUnlock()
+	if userToken != "" {
+		return userToken, nil
 	}
-	// или пытаемся обновить по refresh_token, если он задан
-	if strings.TrimSpace(p.cfg.AdminUserToken) != "" {
+	if adminAccessToken != "" {
+		return adminAccessToken, nil
+	}
+	if adminUserToken != "" {
 		tok, err := p.ensureAdminAccessToken("вызвать VK API (нужен user token)")
 		if err != nil {
 			return "", err
@@ -1466,17 +1793,19 @@ type apiGroup struct {
 type apiPostReq struct {
 	GroupAlias string   `json:"group_alias"`
 	Text       string   `json:"text"`
-	FileIDs    []string `json:"file_ids,omitempty"` // Mattermost file_ids
-	Links      []string `json:"links,omitempty"`    // опционально: ссылки как attachments (VK это принимает)
+	BlobIDs    []string `json:"blob_ids,omitempty"`
+	Links      []string `json:"links,omitempty"`
+	PublishAt  string   `json:"publish_at,omitempty"`
 }
 
 type apiEditReq struct {
 	GroupAlias      string    `json:"group_alias"`
 	PostID          int       `json:"post_id"`
 	Text            string    `json:"text"`
-	KeepAttachments *[]string `json:"keep_attachments,omitempty"` // explicit list of existing VK attachments to keep; if provided empty => clear all
-	FileIDs         []string  `json:"file_ids,omitempty"`
+	KeepAttachments *[]string `json:"keep_attachments,omitempty"`
+	BlobIDs         []string  `json:"blob_ids,omitempty"`
 	Links           []string  `json:"links,omitempty"`
+	PublishAt       string    `json:"publish_at,omitempty"`
 }
 
 type apiSetTokenReq struct {
@@ -1868,6 +2197,365 @@ func (p *Plugin) uploadMMFilesAsWallAttachments(groupID int, userToken string, f
 	return out, nil
 }
 
+func (p *Plugin) uploadTempBlobsAsWallAttachments(groupID int, userToken, ownerUserID string, blobIDs []string) ([]string, error) {
+	if len(blobIDs) == 0 {
+		return nil, nil
+	}
+
+	client := p.httpc
+	if client == nil {
+		client = &http.Client{Timeout: 120 * time.Second}
+		p.httpc = client
+	}
+
+	var photoUploadURL string
+	var docUploadURL string
+
+	getPhotoUploadURL := func() (string, error) {
+		if photoUploadURL != "" {
+			return photoUploadURL, nil
+		}
+		params := url.Values{}
+		params.Set("group_id", strconv.Itoa(groupID))
+		params.Set("access_token", userToken)
+		params.Set("v", vkAPIVersion)
+		raw, err := p.vkRequest("photos.getWallUploadServer", params)
+		if err != nil {
+			return "", err
+		}
+		var srv wallUploadServerResponse
+		if err := json.Unmarshal(raw, &srv); err != nil {
+			return "", err
+		}
+		if srv.UploadURL == "" {
+			return "", fmt.Errorf("photos.getWallUploadServer не вернул upload_url")
+		}
+		photoUploadURL = srv.UploadURL
+		return photoUploadURL, nil
+	}
+
+	getDocUploadURL := func() (string, error) {
+		if docUploadURL != "" {
+			return docUploadURL, nil
+		}
+		params := url.Values{}
+		params.Set("group_id", strconv.Itoa(groupID))
+		params.Set("access_token", userToken)
+		params.Set("v", vkAPIVersion)
+		raw, err := p.vkRequest("docs.getWallUploadServer", params)
+		if err != nil {
+			return "", err
+		}
+		var srv wallUploadServerResponse
+		if err := json.Unmarshal(raw, &srv); err != nil {
+			return "", err
+		}
+		if srv.UploadURL == "" {
+			return "", fmt.Errorf("docs.getWallUploadServer не вернул upload_url")
+		}
+		docUploadURL = srv.UploadURL
+		return docUploadURL, nil
+	}
+
+	out := make([]string, 0, len(blobIDs))
+	for _, blobID := range blobIDs {
+		blobID = strings.TrimSpace(blobID)
+		if blobID == "" {
+			continue
+		}
+		meta, data, err := p.loadTempBlob(blobID, ownerUserID)
+		if err != nil {
+			return nil, fmt.Errorf("temp blob %s: %w", blobID, err)
+		}
+		filename := meta.Filename
+		ctype := meta.MimeType
+		if ctype == "" {
+			ctype = http.DetectContentType(data[:min(512, len(data))])
+		}
+
+		switch {
+		case strings.HasPrefix(ctype, "image/"):
+			uploadURL, err := getPhotoUploadURL()
+			if err != nil {
+				return nil, err
+			}
+			var buf bytes.Buffer
+			writer := multipart.NewWriter(&buf)
+			part, err := writer.CreateFormFile("photo", filename)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := part.Write(data); err != nil {
+				return nil, err
+			}
+			if err := writer.Close(); err != nil {
+				return nil, err
+			}
+			req, err := http.NewRequest(http.MethodPost, uploadURL, &buf)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Content-Type", writer.FormDataContentType())
+			resp, err := client.Do(req)
+			if err != nil {
+				return nil, err
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return nil, fmt.Errorf("VK photo upload HTTP %d: %s", resp.StatusCode, string(body))
+			}
+			var up uploadResult
+			if err := json.Unmarshal(body, &up); err != nil {
+				return nil, fmt.Errorf("VK photo upload decode: %w (%s)", err, string(body))
+			}
+			if up.Photo == "" || up.Server == 0 || up.Hash == "" {
+				return nil, fmt.Errorf("VK photo upload unexpected: %s", string(body))
+			}
+			saveParams := url.Values{}
+			saveParams.Set("group_id", strconv.Itoa(groupID))
+			saveParams.Set("photo", up.Photo)
+			saveParams.Set("server", strconv.Itoa(up.Server))
+			saveParams.Set("hash", up.Hash)
+			saveParams.Set("access_token", userToken)
+			saveParams.Set("v", vkAPIVersion)
+			rawSave, err := p.vkRequest("photos.saveWallPhoto", saveParams)
+			if err != nil {
+				return nil, err
+			}
+			var photos []savedPhoto
+			if err := json.Unmarshal(rawSave, &photos); err != nil {
+				return nil, fmt.Errorf("photos.saveWallPhoto decode: %w", err)
+			}
+			if len(photos) == 0 {
+				return nil, fmt.Errorf("photos.saveWallPhoto: пустой ответ")
+			}
+			ph := photos[0]
+			out = append(out, formatVKAttachment("photo", ph.OwnerID, ph.ID, ph.AccessKey))
+
+		case strings.HasPrefix(ctype, "video/"):
+			saveParams := url.Values{}
+			saveParams.Set("group_id", strconv.Itoa(groupID))
+			saveParams.Set("name", filename)
+			saveParams.Set("access_token", userToken)
+			saveParams.Set("v", vkAPIVersion)
+			rawSave, err := p.vkRequest("video.save", saveParams)
+			if err != nil {
+				return nil, err
+			}
+			var vs videoSaveResult
+			if err := json.Unmarshal(rawSave, &vs); err != nil {
+				return nil, fmt.Errorf("video.save decode: %w", err)
+			}
+			if vs.UploadURL == "" || vs.VideoID == 0 || vs.OwnerID == 0 {
+				return nil, fmt.Errorf("video.save unexpected: %s", string(rawSave))
+			}
+			var buf bytes.Buffer
+			writer := multipart.NewWriter(&buf)
+			part, err := writer.CreateFormFile("video_file", filename)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := part.Write(data); err != nil {
+				return nil, err
+			}
+			if err := writer.Close(); err != nil {
+				return nil, err
+			}
+			req, err := http.NewRequest(http.MethodPost, vs.UploadURL, &buf)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Content-Type", writer.FormDataContentType())
+			resp, err := client.Do(req)
+			if err != nil {
+				return nil, err
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return nil, fmt.Errorf("VK video upload HTTP %d: %s", resp.StatusCode, string(body))
+			}
+			out = append(out, formatVKAttachment("video", vs.OwnerID, vs.VideoID, vs.AccessKey))
+
+		default:
+			uploadURL, err := getDocUploadURL()
+			if err != nil {
+				return nil, err
+			}
+			var buf bytes.Buffer
+			writer := multipart.NewWriter(&buf)
+			part, err := writer.CreateFormFile("file", filename)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := part.Write(data); err != nil {
+				return nil, err
+			}
+			if err := writer.Close(); err != nil {
+				return nil, err
+			}
+			req, err := http.NewRequest(http.MethodPost, uploadURL, &buf)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Content-Type", writer.FormDataContentType())
+			resp, err := client.Do(req)
+			if err != nil {
+				return nil, err
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return nil, fmt.Errorf("VK doc upload HTTP %d: %s", resp.StatusCode, string(body))
+			}
+			var up docUploadResult
+			if err := json.Unmarshal(body, &up); err != nil {
+				return nil, fmt.Errorf("VK doc upload decode: %w (%s)", err, string(body))
+			}
+			if up.File == "" {
+				return nil, fmt.Errorf("VK doc upload unexpected: %s", string(body))
+			}
+			saveParams := url.Values{}
+			saveParams.Set("file", up.File)
+			saveParams.Set("title", filename)
+			saveParams.Set("access_token", userToken)
+			saveParams.Set("v", vkAPIVersion)
+			rawSave, err := p.vkRequest("docs.save", saveParams)
+			if err != nil {
+				return nil, err
+			}
+			var ds docSaveResponse
+			if err := json.Unmarshal(rawSave, &ds); err == nil && ds.Doc.ID != 0 && ds.Doc.OwnerID != 0 {
+				out = append(out, formatVKAttachment("doc", ds.Doc.OwnerID, ds.Doc.ID, ds.Doc.AccessKey))
+				continue
+			}
+			var dsa []docSaveResponse
+			if err := json.Unmarshal(rawSave, &dsa); err == nil && len(dsa) > 0 && dsa[0].Doc.ID != 0 {
+				d := dsa[0].Doc
+				out = append(out, formatVKAttachment("doc", d.OwnerID, d.ID, d.AccessKey))
+				continue
+			}
+			return nil, fmt.Errorf("docs.save unexpected: %s", string(rawSave))
+		}
+	}
+	return out, nil
+}
+
+func (p *Plugin) listWikiPages(groupID int, token string) ([]apiWikiPageLite, error) {
+	params := url.Values{}
+	params.Set("group_id", strconv.Itoa(groupID))
+	params.Set("access_token", token)
+	params.Set("v", vkAPIVersion)
+	raw, err := p.vkRequest("pages.getTitles", params)
+	if err != nil {
+		return nil, err
+	}
+	var items []struct {
+		ID      int    `json:"id"`
+		PageID  int    `json:"page_id"`
+		Title   string `json:"title"`
+		ViewURL string `json:"view_url"`
+		Edited  int64  `json:"edited"`
+		Views   int    `json:"views"`
+	}
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, fmt.Errorf("pages.getTitles decode: %w", err)
+	}
+	out := make([]apiWikiPageLite, 0, len(items))
+	for _, it := range items {
+		pid := it.PageID
+		if pid == 0 {
+			pid = it.ID
+		}
+		out = append(out, apiWikiPageLite{PageID: pid, Title: it.Title, ViewURL: it.ViewURL, Edited: it.Edited, Views: it.Views})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Edited == out[j].Edited {
+			return out[i].Title < out[j].Title
+		}
+		return out[i].Edited > out[j].Edited
+	})
+	return out, nil
+}
+
+func (p *Plugin) getWikiPage(groupID int, token string, pageID int) (*apiWikiPageFull, error) {
+	params := url.Values{}
+	params.Set("group_id", strconv.Itoa(groupID))
+	params.Set("page_id", strconv.Itoa(pageID))
+	params.Set("need_html", "1")
+	params.Set("access_token", token)
+	params.Set("v", vkAPIVersion)
+	raw, err := p.vkRequest("pages.get", params)
+	if err != nil {
+		return nil, err
+	}
+	var item struct {
+		ID      int    `json:"id"`
+		PageID  int    `json:"page_id"`
+		Title   string `json:"title"`
+		Source  string `json:"source"`
+		HTML    string `json:"html"`
+		ViewURL string `json:"view_url"`
+		Edited  int64  `json:"edited"`
+		Views   int    `json:"views"`
+	}
+	if err := json.Unmarshal(raw, &item); err != nil {
+		return nil, fmt.Errorf("pages.get decode: %w", err)
+	}
+	pid := item.PageID
+	if pid == 0 {
+		pid = item.ID
+	}
+	return &apiWikiPageFull{PageID: pid, Title: item.Title, Source: item.Source, HTML: item.HTML, ViewURL: item.ViewURL, Edited: item.Edited, Views: item.Views}, nil
+}
+
+func (p *Plugin) saveWikiPage(groupID int, token string, req apiWikiPageReq) (int, error) {
+	params := url.Values{}
+	params.Set("group_id", strconv.Itoa(groupID))
+	params.Set("access_token", token)
+	params.Set("v", vkAPIVersion)
+	params.Set("text", req.Source)
+	if strings.TrimSpace(req.Title) != "" {
+		params.Set("title", strings.TrimSpace(req.Title))
+	}
+	if req.PageID > 0 {
+		params.Set("page_id", strconv.Itoa(req.PageID))
+	}
+	raw, err := p.vkRequest("pages.save", params)
+	if err != nil {
+		return 0, err
+	}
+	var pageID int
+	if err := json.Unmarshal(raw, &pageID); err == nil && pageID > 0 {
+		return pageID, nil
+	}
+	var resp struct {
+		PageID int `json:"page_id"`
+	}
+	if err := json.Unmarshal(raw, &resp); err == nil && resp.PageID > 0 {
+		return resp.PageID, nil
+	}
+	return 0, fmt.Errorf("pages.save unexpected: %s", string(raw))
+}
+
+func (p *Plugin) parseWiki(groupID int, token, source string) (string, error) {
+	params := url.Values{}
+	params.Set("group_id", strconv.Itoa(groupID))
+	params.Set("text", source)
+	params.Set("access_token", token)
+	params.Set("v", vkAPIVersion)
+	raw, err := p.vkRequest("pages.parseWiki", params)
+	if err != nil {
+		return "", err
+	}
+	var html string
+	if err := json.Unmarshal(raw, &html); err != nil {
+		return "", fmt.Errorf("pages.parseWiki decode: %w", err)
+	}
+	return html, nil
+}
+
 func min(a, b int) int {
 	if a < b {
 		return a
@@ -1876,16 +2564,49 @@ func min(a, b int) int {
 }
 
 func (p *Plugin) ServeHTTP(c *plugin.Context, w http.ResponseWriter, r *http.Request) {
-	// ожидаем /api/v1/...
 	if !strings.HasPrefix(r.URL.Path, "/api/") {
 		http.NotFound(w, r)
 		return
 	}
 
-	uid, _, ok := p.requireKnownUserHTTP(c, r)
+	if r.Method == http.MethodGet && r.URL.Path == "/api/v1/me" {
+		uid := p.userIDFromHTTP(c, r)
+		if uid == "" {
+			writeJSONResp(w, http.StatusOK, apiMeResponse{Allowed: false})
+			return
+		}
+		u, err := p.ensureKnownUser(uid)
+		if err != nil {
+			writeJSONResp(w, http.StatusOK, apiMeResponse{Allowed: false})
+			return
+		}
+		writeJSONResp(w, http.StatusOK, apiMeResponse{Allowed: true, Role: normalizeUserRole(u), Username: u.Username})
+		return
+	}
+
+	uid, user, ok := p.requireKnownUserHTTP(c, r)
 	if !ok {
 		writeJSONResp(w, http.StatusUnauthorized, apiError{Error: "unauthorized: user not allowed"})
 		return
+	}
+	_ = user
+
+	resolveGroup := func(alias string) (*VKGroup, int, error) {
+		alias = strings.TrimSpace(alias)
+		if alias == "" {
+			return nil, 0, errors.New("group_alias required")
+		}
+		p.mu.RLock()
+		group := p.cfg.VKGroups[alias]
+		p.mu.RUnlock()
+		if group == nil {
+			return nil, 0, errors.New("unknown group alias")
+		}
+		gid, err := strconv.Atoi(strings.TrimSpace(group.GroupID))
+		if err != nil || gid <= 0 {
+			return nil, 0, errors.New("bad group_id")
+		}
+		return group, gid, nil
 	}
 
 	switch {
@@ -1901,6 +2622,7 @@ func (p *Plugin) ServeHTTP(c *plugin.Context, w http.ResponseWriter, r *http.Req
 		for alias, g := range cfg.VKGroups {
 			groups = append(groups, apiGroup{Alias: alias, GroupID: g.GroupID})
 		}
+		sort.Slice(groups, func(i, j int) bool { return groups[i].Alias < groups[j].Alias })
 		writeJSONResp(w, 200, groups)
 		return
 
@@ -1930,6 +2652,60 @@ func (p *Plugin) ServeHTTP(c *plugin.Context, w http.ResponseWriter, r *http.Req
 		writeJSONResp(w, 200, map[string]any{"ok": true})
 		return
 
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/blob/upload":
+		r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+		if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
+			writeJSONResp(w, 400, apiError{Error: "bad multipart upload: " + err.Error()})
+			return
+		}
+		files := r.MultipartForm.File["files"]
+		if len(files) == 0 {
+			writeJSONResp(w, 400, apiError{Error: "no files"})
+			return
+		}
+		out := make([]apiBlobInfo, 0, len(files))
+		for _, fh := range files {
+			f, err := fh.Open()
+			if err != nil {
+				writeJSONResp(w, 500, apiError{Error: err.Error()})
+				return
+			}
+			data, err := io.ReadAll(f)
+			f.Close()
+			if err != nil {
+				writeJSONResp(w, 500, apiError{Error: err.Error()})
+				return
+			}
+			mimeType := fh.Header.Get("Content-Type")
+			if mimeType == "" && len(data) > 0 {
+				mimeType = http.DetectContentType(data[:min(512, len(data))])
+			}
+			meta, err := p.saveTempBlob(uid, fh.Filename, mimeType, data)
+			if err != nil {
+				writeJSONResp(w, 500, apiError{Error: err.Error()})
+				return
+			}
+			out = append(out, apiBlobInfo{ID: meta.ID, Filename: meta.Filename, MimeType: meta.MimeType, Size: meta.Size, CreatedAt: meta.CreatedAt.Format(time.RFC3339)})
+		}
+		writeJSONResp(w, 200, out)
+		return
+
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/blob/delete":
+		var req struct {
+			BlobIDs []string `json:"blob_ids"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONResp(w, 400, apiError{Error: "bad json"})
+			return
+		}
+		for _, id := range req.BlobIDs {
+			if meta, _, err := p.loadTempBlob(id, uid); err == nil && meta != nil {
+				_ = p.deleteTempBlob(id)
+			}
+		}
+		writeJSONResp(w, 200, map[string]any{"ok": true})
+		return
+
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/wall/get":
 		alias := strings.TrimSpace(r.URL.Query().Get("group_alias"))
 		pidStr := strings.TrimSpace(r.URL.Query().Get("post_id"))
@@ -1942,22 +2718,16 @@ func (p *Plugin) ServeHTTP(c *plugin.Context, w http.ResponseWriter, r *http.Req
 			writeJSONResp(w, 400, apiError{Error: "bad post_id"})
 			return
 		}
-
+		_, gid, err := resolveGroup(alias)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: err.Error()})
+			return
+		}
 		userToken, err := p.getVkUserTokenFor(uid)
 		if err != nil {
 			writeJSONResp(w, 400, apiError{Error: "VK user token required: " + err.Error()})
 			return
 		}
-
-		p.mu.RLock()
-		group := p.cfg.VKGroups[alias]
-		p.mu.RUnlock()
-		if group == nil {
-			writeJSONResp(w, 400, apiError{Error: "unknown group alias"})
-			return
-		}
-		gid, _ := strconv.Atoi(strings.TrimSpace(group.GroupID))
-
 		post, err := p.getGroupWallPostFull(gid, userToken, pid)
 		if err != nil {
 			writeJSONResp(w, 500, apiError{Error: err.Error()})
@@ -1968,35 +2738,45 @@ func (p *Plugin) ServeHTTP(c *plugin.Context, w http.ResponseWriter, r *http.Req
 
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/wall/list":
 		alias := strings.TrimSpace(r.URL.Query().Get("group_alias"))
-		countStr := strings.TrimSpace(r.URL.Query().Get("count"))
-		count := 10
-		if countStr != "" {
-			if v, err := strconv.Atoi(countStr); err == nil && v > 0 && v <= 100 {
-				count = v
-			}
+		count := 30
+		if v, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("count"))); err == nil && v > 0 && v <= 100 {
+			count = v
 		}
-		if alias == "" {
-			writeJSONResp(w, 400, apiError{Error: "group_alias required"})
+		_, gid, err := resolveGroup(alias)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: err.Error()})
 			return
 		}
-
-		// ВСЕГДА user token (по твоему требованию)
 		userToken, err := p.getVkUserTokenFor(uid)
 		if err != nil {
 			writeJSONResp(w, 400, apiError{Error: "VK user token required: " + err.Error()})
 			return
 		}
-
-		p.mu.RLock()
-		g := p.cfg.VKGroups[alias]
-		p.mu.RUnlock()
-		if g == nil {
-			writeJSONResp(w, 400, apiError{Error: "unknown group alias"})
+		posts, err := p.listGroupPosts(gid, userToken, count, "")
+		if err != nil {
+			writeJSONResp(w, 500, apiError{Error: err.Error()})
 			return
 		}
-		gid, _ := strconv.Atoi(strings.TrimSpace(g.GroupID))
+		writeJSONResp(w, 200, posts)
+		return
 
-		posts, err := p.listGroupPosts(gid, userToken, count)
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/wall/scheduled":
+		alias := strings.TrimSpace(r.URL.Query().Get("group_alias"))
+		count := 100
+		if v, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("count"))); err == nil && v > 0 && v <= 100 {
+			count = v
+		}
+		_, gid, err := resolveGroup(alias)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: err.Error()})
+			return
+		}
+		userToken, err := p.getVkUserTokenFor(uid)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: "VK user token required: " + err.Error()})
+			return
+		}
+		posts, err := p.listGroupPosts(gid, userToken, count, "postponed")
 		if err != nil {
 			writeJSONResp(w, 500, apiError{Error: err.Error()})
 			return
@@ -2020,74 +2800,60 @@ func (p *Plugin) ServeHTTP(c *plugin.Context, w http.ResponseWriter, r *http.Req
 			writeJSONResp(w, 400, apiError{Error: "text is empty"})
 			return
 		}
-
-		p.mu.RLock()
-		group := p.cfg.VKGroups[req.GroupAlias]
-		p.mu.RUnlock()
-		if group == nil {
-			writeJSONResp(w, 400, apiError{Error: "unknown group alias"})
+		group, gid, err := resolveGroup(req.GroupAlias)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: err.Error()})
 			return
 		}
-		gid, _ := strconv.Atoi(strings.TrimSpace(group.GroupID))
-
-		// правило:
-		// - текст без картинок (FileIDs==0) можно постить "по-старому" (group token или любой доступный)
-		// - если есть картинки/файлы -> ОБЯЗАТЕЛЕН user token
-		needUserToken := len(req.FileIDs) > 0
+		publishDate, err := parsePublishAtRFC3339(req.PublishAt)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: err.Error()})
+			return
+		}
+		if publishDate <= time.Now().UTC().Unix()+5 {
+			publishDate = 0
+		}
+		needUserToken := len(req.BlobIDs) > 0 || publishDate > 0
 		var userToken string
-		var err error
 		if needUserToken {
 			userToken, err = p.getVkUserTokenFor(uid)
 			if err != nil {
-				writeJSONResp(w, 400, apiError{Error: "VK user token required for attachments: " + err.Error()})
+				writeJSONResp(w, 400, apiError{Error: "VK user token required: " + err.Error()})
 				return
 			}
 		}
-
-		// attachments = links + uploaded photos
-		finalAtt := make([]string, 0, len(req.Links)+len(req.FileIDs))
+		finalAtt := make([]string, 0, len(req.Links)+len(req.BlobIDs))
 		for _, l := range req.Links {
-			l = strings.TrimSpace(l)
-			if l != "" {
+			if l = strings.TrimSpace(l); l != "" {
 				finalAtt = append(finalAtt, l)
 			}
 		}
-		if len(req.FileIDs) > 0 {
-			atts, err := p.uploadMMFilesAsWallAttachments(gid, userToken, req.FileIDs)
+		if len(req.BlobIDs) > 0 {
+			atts, err := p.uploadTempBlobsAsWallAttachments(gid, userToken, uid, req.BlobIDs)
 			if err != nil {
 				writeJSONResp(w, 500, apiError{Error: err.Error()})
 				return
 			}
 			finalAtt = append(finalAtt, atts...)
 		}
-
-		// token для wall.post:
-		// - если нет файлов: можно group token; если его нет — падаем на user/admin
 		wallToken := strings.TrimSpace(group.GroupToken)
 		if wallToken == "" || needUserToken {
-			// при наличии файлов — используем именно user token
-			if needUserToken {
-				wallToken = userToken
-			} else {
-				// текст-only, но group token нет => берём user/admin token как запас
-				wallToken, err = p.getVkUserTokenFor(uid)
+			if userToken == "" {
+				userToken, err = p.getVkUserTokenFor(uid)
 				if err != nil {
 					writeJSONResp(w, 400, apiError{Error: "no token available: " + err.Error()})
 					return
 				}
 			}
+			wallToken = userToken
 		}
-
-		postID, err := p.postToGroupWall(gid, wallToken, req.Text, finalAtt)
+		postID, err := p.postToGroupWall(gid, wallToken, req.Text, finalAtt, publishDate)
 		if err != nil {
 			writeJSONResp(w, 500, apiError{Error: err.Error()})
 			return
 		}
-		writeJSONResp(w, 200, map[string]any{
-			"post_id":  postID,
-			"group_id": gid,
-			"link":     fmt.Sprintf("https://vk.com/wall-%d_%d", gid, postID),
-		})
+		p.deleteTempBlobs(req.BlobIDs)
+		writeJSONResp(w, 200, map[string]any{"post_id": postID, "group_id": gid, "link": fmt.Sprintf("https://vk.com/wall-%d_%d", gid, postID), "publish_date": publishDate})
 		return
 
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/wall/edit":
@@ -2106,59 +2872,203 @@ func (p *Plugin) ServeHTTP(c *plugin.Context, w http.ResponseWriter, r *http.Req
 			writeJSONResp(w, 400, apiError{Error: "text is empty"})
 			return
 		}
-
-		// ВСЕГДА user token для edit (по твоему требованию)
+		_, gid, err := resolveGroup(req.GroupAlias)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: err.Error()})
+			return
+		}
 		userToken, err := p.getVkUserTokenFor(uid)
 		if err != nil {
 			writeJSONResp(w, 400, apiError{Error: "VK user token required for edit: " + err.Error()})
 			return
 		}
-
-		p.mu.RLock()
-		group := p.cfg.VKGroups[req.GroupAlias]
-		p.mu.RUnlock()
-		if group == nil {
-			writeJSONResp(w, 400, apiError{Error: "unknown group alias"})
-			return
-		}
-		gid, _ := strconv.Atoi(strings.TrimSpace(group.GroupID))
-
-		finalAtt := make([]string, 0, len(req.Links)+len(req.FileIDs)+8)
-		// если передан keep_attachments — считаем, что пользователь явно управляет вложениями (в т.ч. может удалить все)
+		finalAtt := make([]string, 0, len(req.Links)+len(req.BlobIDs)+8)
 		if req.KeepAttachments != nil {
 			for _, a := range *req.KeepAttachments {
-				a = strings.TrimSpace(a)
-				if a != "" {
+				if a = strings.TrimSpace(a); a != "" {
 					finalAtt = append(finalAtt, a)
 				}
 			}
 		}
 		for _, l := range req.Links {
-			l = strings.TrimSpace(l)
-			if l != "" {
+			if l = strings.TrimSpace(l); l != "" {
 				finalAtt = append(finalAtt, l)
 			}
 		}
-		if len(req.FileIDs) > 0 {
-			atts, err := p.uploadMMFilesAsWallAttachments(gid, userToken, req.FileIDs)
+		if len(req.BlobIDs) > 0 {
+			atts, err := p.uploadTempBlobsAsWallAttachments(gid, userToken, uid, req.BlobIDs)
 			if err != nil {
 				writeJSONResp(w, 500, apiError{Error: err.Error()})
 				return
 			}
 			finalAtt = append(finalAtt, atts...)
 		}
-
-		forceAttachments := req.KeepAttachments != nil || len(req.Links) > 0 || len(req.FileIDs) > 0
-		newID, err := p.editGroupWallPost(gid, userToken, req.PostID, req.Text, finalAtt, forceAttachments)
+		publishDate, err := parsePublishAtRFC3339(req.PublishAt)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: err.Error()})
+			return
+		}
+		forceAttachments := req.KeepAttachments != nil || len(req.Links) > 0 || len(req.BlobIDs) > 0
+		forcePublishDate := strings.TrimSpace(req.PublishAt) != ""
+		newID, err := p.editGroupWallPost(gid, userToken, req.PostID, req.Text, finalAtt, forceAttachments, publishDate, forcePublishDate)
 		if err != nil {
 			writeJSONResp(w, 500, apiError{Error: err.Error()})
 			return
 		}
-		writeJSONResp(w, 200, map[string]any{
-			"post_id":  newID,
-			"group_id": gid,
-			"link":     fmt.Sprintf("https://vk.com/wall-%d_%d", gid, newID),
-		})
+		p.deleteTempBlobs(req.BlobIDs)
+		writeJSONResp(w, 200, map[string]any{"post_id": newID, "group_id": gid, "link": fmt.Sprintf("https://vk.com/wall-%d_%d", gid, newID), "publish_date": publishDate})
+		return
+
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/wall/publish_now":
+		var req apiPublishNowReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONResp(w, 400, apiError{Error: "bad json"})
+			return
+		}
+		_, gid, err := resolveGroup(req.GroupAlias)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: err.Error()})
+			return
+		}
+		userToken, err := p.getVkUserTokenFor(uid)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: "VK user token required: " + err.Error()})
+			return
+		}
+		postID, err := p.publishScheduledGroupWallPost(gid, userToken, req.PostID)
+		if err != nil {
+			writeJSONResp(w, 500, apiError{Error: err.Error()})
+			return
+		}
+		writeJSONResp(w, 200, map[string]any{"post_id": postID, "group_id": gid, "link": fmt.Sprintf("https://vk.com/wall-%d_%d", gid, postID)})
+		return
+
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/wall/delete":
+		var req apiDeletePostReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONResp(w, 400, apiError{Error: "bad json"})
+			return
+		}
+		_, gid, err := resolveGroup(req.GroupAlias)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: err.Error()})
+			return
+		}
+		userToken, err := p.getVkUserTokenFor(uid)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: "VK user token required: " + err.Error()})
+			return
+		}
+		if err := p.deleteGroupWallPost(gid, userToken, req.PostID); err != nil {
+			writeJSONResp(w, 500, apiError{Error: err.Error()})
+			return
+		}
+		writeJSONResp(w, 200, map[string]any{"ok": true})
+		return
+
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/wiki/list":
+		alias := strings.TrimSpace(r.URL.Query().Get("group_alias"))
+		_, gid, err := resolveGroup(alias)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: err.Error()})
+			return
+		}
+		userToken, err := p.getVkUserTokenFor(uid)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: "VK user token required: " + err.Error()})
+			return
+		}
+		items, err := p.listWikiPages(gid, userToken)
+		if err != nil {
+			writeJSONResp(w, 500, apiError{Error: err.Error()})
+			return
+		}
+		writeJSONResp(w, 200, items)
+		return
+
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/wiki/get":
+		alias := strings.TrimSpace(r.URL.Query().Get("group_alias"))
+		pid, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("page_id")))
+		if err != nil || pid <= 0 {
+			writeJSONResp(w, 400, apiError{Error: "page_id required"})
+			return
+		}
+		_, gid, err := resolveGroup(alias)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: err.Error()})
+			return
+		}
+		userToken, err := p.getVkUserTokenFor(uid)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: "VK user token required: " + err.Error()})
+			return
+		}
+		page, err := p.getWikiPage(gid, userToken, pid)
+		if err != nil {
+			writeJSONResp(w, 500, apiError{Error: err.Error()})
+			return
+		}
+		writeJSONResp(w, 200, page)
+		return
+
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/wiki/save":
+		var req apiWikiPageReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONResp(w, 400, apiError{Error: "bad json"})
+			return
+		}
+		if strings.TrimSpace(req.Source) == "" {
+			writeJSONResp(w, 400, apiError{Error: "source is empty"})
+			return
+		}
+		_, gid, err := resolveGroup(req.GroupAlias)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: err.Error()})
+			return
+		}
+		userToken, err := p.getVkUserTokenFor(uid)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: "VK user token required: " + err.Error()})
+			return
+		}
+		pageID, err := p.saveWikiPage(gid, userToken, req)
+		if err != nil {
+			writeJSONResp(w, 500, apiError{Error: err.Error()})
+			return
+		}
+		page, err := p.getWikiPage(gid, userToken, pageID)
+		if err != nil {
+			writeJSONResp(w, 200, map[string]any{"page_id": pageID, "view_url": fmt.Sprintf("https://vk.com/page-%d_%d", gid, pageID)})
+			return
+		}
+		if page.ViewURL == "" {
+			page.ViewURL = fmt.Sprintf("https://vk.com/page-%d_%d", gid, pageID)
+		}
+		writeJSONResp(w, 200, page)
+		return
+
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/wiki/preview":
+		var req apiWikiPageReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONResp(w, 400, apiError{Error: "bad json"})
+			return
+		}
+		_, gid, err := resolveGroup(req.GroupAlias)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: err.Error()})
+			return
+		}
+		userToken, err := p.getVkUserTokenFor(uid)
+		if err != nil {
+			writeJSONResp(w, 400, apiError{Error: "VK user token required: " + err.Error()})
+			return
+		}
+		html, err := p.parseWiki(gid, userToken, req.Source)
+		if err != nil {
+			writeJSONResp(w, 500, apiError{Error: err.Error()})
+			return
+		}
+		writeJSONResp(w, 200, map[string]any{"html": html})
 		return
 	}
 

@@ -1,16 +1,11 @@
 import {PLUGIN_ID} from './constants';
 
 function basePath(): string {
-    // Mattermost может жить не в корне домена
     return (window as any).basename || '';
 }
 
 function pluginBase(): string {
     return `${basePath()}/plugins/${PLUGIN_ID}`;
-}
-
-function mmApiBase(): string {
-    return `${basePath()}/api/v4`;
 }
 
 function getCookie(name: string): string {
@@ -35,7 +30,7 @@ async function fetchJSON(url: string, init: RequestInit): Promise<any> {
     const res = await fetch(url, {
         ...init,
         headers,
-        credentials: 'include', // важно
+        credentials: 'include',
     });
 
     const json = await res.json().catch(() => ({}));
@@ -57,37 +52,37 @@ export async function apiPost(path: string, body: any): Promise<any> {
     });
 }
 
-export async function uploadFilesToMattermost(channelId: string, files: FileList): Promise<string[]> {
-    if (!channelId) {
-        throw new Error('channelId is empty');
-    }
-    if (!files || files.length === 0) {
+export async function uploadBlobs(files: FileList | File[]): Promise<any[]> {
+    const list = Array.isArray(files) ? files : Array.from(files || []);
+    if (list.length === 0) {
         return [];
     }
 
     const form = new FormData();
-    for (let i = 0; i < files.length; i++) {
-        form.append('files', files[i]);
+    for (const file of list) {
+        form.append('files', file);
     }
 
     const headers = new Headers();
     withCSRF(headers);
 
-    const res = await fetch(`${mmApiBase()}/files?channel_id=${encodeURIComponent(channelId)}`, {
+    const res = await fetch(`${pluginBase()}/api/v1/blob/upload`, {
         method: 'POST',
         credentials: 'include',
-        headers, // НЕ ставь Content-Type, браузер сам выставит boundary
+        headers,
         body: form,
     });
 
     const json = await res.json().catch(() => ({}));
     if (!res.ok) {
-        throw new Error(json?.message || json?.error || `MM upload HTTP ${res.status}`);
+        throw new Error(json?.error || json?.message || `HTTP ${res.status}`);
     }
+    return Array.isArray(json) ? json : [];
+}
 
-    const ids: string[] = [];
-    for (const fi of json?.file_infos || []) {
-        if (fi?.id) ids.push(fi.id);
+export async function deleteBlobs(blobIds: string[]): Promise<void> {
+    if (!blobIds || blobIds.length === 0) {
+        return;
     }
-    return ids;
+    await apiPost('/api/v1/blob/delete', {blob_ids: blobIds});
 }
